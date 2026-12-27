@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Observation
+import Synchronization
 import os
 
 /// Choices kept between launches. The mic is left out on purpose: it is only ever on when asked.
@@ -11,7 +12,18 @@ private enum Saved {
 
 @MainActor @Observable
 final class DuoModel {
+    /// Every pair of headphones the Mac is connected to, including those turned off in the app.
+    private(set) var connected: [AudioDevice] = []
+    /// The ones in use.
     private(set) var headsets: [AudioDevice] = []
+    /// Battery percentages, by lowercase address.
+    private(set) var batteries: [String: Int] = [:]
+    /// Sample rates of the headsets in use, by UID.
+    private(set) var rates: [String: Double] = [:]
+    /// The version waiting on GitHub, if this one is older.
+    private(set) var newVersion: String?
+    /// When the sleep timer mutes the sound.
+    private(set) var mutesAt: Date?
     private(set) var volumes: [String: Float] = [:]
     private(set) var isPlayingToBoth = false
     private(set) var isTalking = false
@@ -22,7 +34,25 @@ final class DuoModel {
     private(set) var paired: [PairedHeadset] = []
     private(set) var connecting: Set<String> = []
     var wantsBoth = Saved.store.object(forKey: "wantsBoth") as? Bool ?? true {
-        didSet { Saved.store.set(wantsBoth, forKey: "wantsBoth"); sync() }
+        didSet {
+            Saved.store.set(wantsBoth, forKey: "wantsBoth")
+            if !wantsBoth { stopReconnecting() }
+            sync()
+        }
+    }
+    /// How long to keep trying after a headset drops out; 0 turns it off.
+    var reconnectSeconds = Saved.store.object(forKey: "reconnectSeconds") as? Int ?? 10 {
+        didSet { Saved.store.set(reconnectSeconds, forKey: "reconnectSeconds"); if reconnectSeconds == 0 { stopReconnecting() } }
+    }
+    var keepsAwake = Saved.store.bool(forKey: "keepsAwake") {
+        didSet { Saved.store.set(keepsAwake, forKey: "keepsAwake"); updateAwake() }
+    }
+    var checksForUpdates = Saved.store.object(forKey: "checksForUpdates") as? Bool ?? true {
+        didSet { Saved.store.set(checksForUpdates, forKey: "checksForUpdates"); newVersion = nil; nextUpdateCheck = .distantPast }
+    }
+    /// Address of the headset that sets the timing for the others.
+    private var clockAddress = Saved.store.string(forKey: "clock") {
+        didSet { Saved.store.set(clockAddress, forKey: "clock"); sync() }
     }
     var wantsTalk = false { didSet { wantsTalk ? askForMic() : restartTalk() } }
     static let macMic = "mac"
@@ -31,8 +61,20 @@ final class DuoModel {
     var micChoice = Saved.store.string(forKey: "mic") ?? DuoModel.macMic {
         didSet { Saved.store.set(micChoice, forKey: "mic"); restartTalk() }
     }
-    var voiceGain = Saved.float("voiceGain", default: DuoModel.defaultGain) {
-        didSet { Saved.store.set(voiceGain, forKey: "voiceGain"); settings.gain = voiceGain }
+    /// Each mic's slider, 0...1, by `macMic` or headset address. Missing means the default.
+    private var micShares = Saved.store.dictionary(forKey: "micShares") as? [String: Float] ?? [:] {
+        didSet { Saved.store.set(micShares, forKey: "micShares"); updateMicGains() }
+    }
+    private(set) var mutedMics: Set<String> = [] { didSet { updateMicGains() } }
+    /// Both extra volumes start off each time, so nobody gets a loud surprise.
+    var hasExtraVoices = false { didSet { updateMicGains() } }
+    var wantsExtraVolume = false { didSet { restartExtraVolume() } }
+    private(set) var isExtraVolumeWorking = false
+    var softensLoudVoices = Saved.store.object(forKey: "softensLoudVoices") as? Bool ?? true {
+        didSet {
+            Saved.store.set(softensLoudVoices, forKey: "softensLoudVoices")
+            settings.softensLoudVoices.store(softensLoudVoices, ordering: .relaxed)
+        }
     }
     /// Higher picks up quieter speech.
     var sensitivity = Saved.float("sensitivity", default: DuoModel.defaultSensitivity) {
@@ -48,10 +90,11 @@ final class DuoModel {
         didSet { Saved.store.set(excluded.sorted(), forKey: "excluded"); sync() }
     }
 
-    static let gainRange: ClosedRange<Float> = 0.5...12
+    static let reconnectChoices = [0, 5, 10, 30]
+    static let timerMinutes = [30, 60, 90, 120]
     static let sensitivityRange: ClosedRange<Float> = 20...65
     static let holdRange: ClosedRange<Float> = 0.3...2
-    private static let defaultGain: Float = 3
+    private static let defaultMicShare: Float = 0.5
     private static let defaultSensitivity: Float = 52
 
     private static let log = Logger(subsystem: "uz.rasulov.movieduo", category: "voice")
@@ -77,7 +120,17 @@ final class DuoModel {
     private var joined: [String] = []
     private var previousOutputUID: String?
     private var paths: [TalkPath] = []
+    private var micGains: [String: MicGain] = [:]
+    private var extraVolume: ExtraVolume?
     private var pendingSync: Task<Void, Never>?
+    private var reconnects: [String: Task<Void, Never>] = [:]
+    /// Name of the headset that dropped out and is being called back.
+    private(set) var reconnecting: String?
+    private let awake = KeepAwake()
+    private var nextBatteryCheck = Date.distantPast
+    private var nextUpdateCheck = Date.distantPast
+    private static let batteryInterval: TimeInterval = 30
+    private static let updateInterval: TimeInterval = 24 * 60 * 60
     private static let settleTime = Duration.seconds(2)
     private static let keyStep: Float = 1.0 / 16
 
@@ -85,24 +138,30 @@ final class DuoModel {
 
     var status: String {
         if let otherOutput { return "Sound is going to \(otherOutput)" }
-        if isPlayingToBoth { return "Playing to both" }
+        if let reconnecting { return "Reconnecting \(reconnecting)…" }
+        if isPlayingToBoth { return headsets.count > 2 ? "Playing to all \(headsets.count)" : "Playing to both" }
+        if wantsBoth, headsets.count < 2, connected.count > 1 { return "Turn on one more below" }
         switch headsets.count {
-        case 0: return "Connect both headphones to start"
-        case 1: return "Now connect the other headphones"
+        case 0: return "Connect two headphones"
+        case 1: return "Connect one more"
         default: return "Off"
         }
     }
 
     init() {
-        settings.gain = voiceGain
+        settings.softensLoudVoices.store(softensLoudVoices, ordering: .relaxed)
         settings.thresholdDB = -sensitivity
         settings.holdSeconds = holdSeconds
+        #if DEMO
+        showDemo()
+        #else
         Devices.destroyDuo()
         keys.isActive = { [weak self] in MainActor.assumeIsolated { self.map { $0.isPlayingToBoth && $0.otherOutput == nil } ?? false } }
         keys.onPress = { [weak self] key in MainActor.assumeIsolated { self?.press(key) } }
         Devices.onDeviceListChange { [weak self] in MainActor.assumeIsolated { self?.scheduleSync() } }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         sync()
+        #endif
     }
 
     // MARK: Playing to both
@@ -118,25 +177,40 @@ final class DuoModel {
     }
 
     private func sync() {
-        headsets = Devices.all().filter { $0.isHeadset && !excluded.contains($0.address.lowercased()) }.sorted { $0.uid < $1.uid }
+        #if !DEMO
+        syncDevices()
+        #endif
+    }
+
+    private func syncDevices() {
+        let all = Devices.all()
+        let dropped = headsets.filter { old in old.isBluetooth && joined.contains(old.uid) && !all.contains { $0.uid == old.uid } }
+        connected = all.filter(\.isHeadset).sorted { $0.uid < $1.uid }
+        let before = headsets
+        headsets = connected.filter(isIncluded)
+        // Chosen only when the set changes: rates also move when a mic opens, and that must not restart the sound.
+        if before != headsets { automaticClock = MainClock.automatic(headsets) { Devices.sampleRate($0.id) }?.address }
+        dropped.filter(isIncluded).forEach(reconnect)
+        nextBatteryCheck = .distantPast
         let addresses = Set(headsets.map(\.address))
-        headsetsWithMic = Set(Devices.all().filter(\.hasInput).map(\.address)).intersection(addresses)
+        headsetsWithMic = Set(all.filter(\.hasInput).map(\.address)).intersection(addresses)
         readVolumes()
-        let wanted = wantsBoth && headsets.count >= 2 ? headsets.map(\.uid) : []
+        let wanted = wantsBoth && headsets.count >= 2 ? inClockOrder.map(\.uid) : []
         guard wanted != joined else { return }
         leave()
         if !wanted.isEmpty { join() }
         restartTalk()
+        restartExtraVolume()
     }
 
     private func join() {
         do {
             let current = Devices.defaultOutput
             previousOutputUID = Devices.all().first { $0.id == current }?.uid
-            let id = try Devices.createDuo(headsets)
+            let id = try Devices.createDuo(inClockOrder)
             duo = id
             try Devices.setDefaultOutput(id)
-            joined = headsets.map(\.uid)
+            joined = inClockOrder.map(\.uid)
             isPlayingToBoth = true
             message = nil
         } catch {
@@ -147,6 +221,7 @@ final class DuoModel {
 
     private func leave() {
         stopTalk()
+        stopExtraVolume()
         if let duo {
             let wasDefault = Devices.defaultOutput == duo
             Devices.destroyDuo()
@@ -158,7 +233,20 @@ final class DuoModel {
         otherOutput = nil
     }
 
-    func quit() { leave() }
+    func quit() { stopReconnecting(); leave() }
+
+    private var automaticClock: String?
+    private var inClockOrder: [AudioDevice] {
+        let isChosenHere = headsets.contains { $0.address == clockAddress }
+        return MainClock.order(headsets, main: isChosenHere ? clockAddress : automaticClock, id: \.address)
+    }
+
+    func isClock(_ headset: AudioDevice) -> Bool { inClockOrder.first == headset }
+
+    func useAsClock(_ headset: AudioDevice) { clockAddress = headset.address }
+
+    /// Joined headsets that run at different sample rates can sound off pitch.
+    var hasMixedRates: Bool { isPlayingToBoth && Set(rates.values).count > 1 }
 
     func takeOutput() {
         guard let duo else { return }
@@ -175,13 +263,21 @@ final class DuoModel {
         if other != otherOutput { otherOutput = other }
     }
 
-    func setIncluded(_ headset: PairedHeadset, _ isIncluded: Bool) {
-        excluded = isIncluded ? excluded.subtracting([headset.id]) : excluded.union([headset.id])
+    func isIncluded(_ headset: AudioDevice) -> Bool { !excluded.contains(headset.address.lowercased()) }
+
+    /// `id` is a lowercase address.
+    func setIncluded(_ id: String, _ isIncluded: Bool) {
+        excluded = isIncluded ? excluded.subtracting([id]) : excluded.union([id])
+        // Turning one of two off should leave the sound on the other, not on whatever played before.
+        guard wantsBoth, !isIncluded, headsets.count == 1, connected.count > 1 else { return }
+        do { try Devices.setDefaultOutput(headsets[0].id) } catch { message = error.localizedDescription }
     }
 
     func resetVoice() {
         micChoice = Self.macMic
-        voiceGain = Self.defaultGain
+        micShares = [:]
+        mutedMics = []
+        softensLoudVoices = true
         sensitivity = Self.defaultSensitivity
         holdSeconds = SpeechGate.defaultHoldSeconds
     }
@@ -193,6 +289,61 @@ final class DuoModel {
             let isConnected = await PairedHeadsets.connect(headset)
             connecting.remove(headset.id)
             if !isConnected { message = "Couldn't reach \(headset.name). Turn it on, and check it isn't in use by your phone." }
+        }
+    }
+
+    /// Keeps trying until the headset is back or the time is up.
+    private func reconnect(_ lost: AudioDevice) {
+        guard wantsBoth, reconnectSeconds > 0 else { return }
+        let headset = PairedHeadset(id: lost.address.lowercased(), name: lost.name)
+        let deadline = Date.now.addingTimeInterval(TimeInterval(reconnectSeconds))
+        reconnects[headset.id]?.cancel()
+        connecting.insert(headset.id)
+        reconnecting = shortName(lost.name)
+        reconnects[headset.id] = Task {
+            while !Task.isCancelled, Date.now < deadline {
+                if await PairedHeadsets.connect(headset) { break }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            // A cancelled try may have been replaced by a newer one, which owns the entry now.
+            guard !Task.isCancelled else { return }
+            connecting.remove(headset.id)
+            reconnects[headset.id] = nil
+            if reconnects.isEmpty { reconnecting = nil }
+        }
+    }
+
+    private func stopReconnecting() {
+        reconnects.values.forEach { $0.cancel() }
+        connecting.subtract(reconnects.keys)
+        reconnects = [:]
+        reconnecting = nil
+    }
+
+    // MARK: Extras
+
+    func setTimer(minutes: Int?) { mutesAt = minutes.map { Date.now.addingTimeInterval(TimeInterval($0 * 60)) } }
+
+    private func updateAwake() { awake.set(keepsAwake && isPlayingToBoth && otherOutput == nil && !isMuted) }
+
+    private func runTimer() {
+        guard let mutesAt, Date.now >= mutesAt else { return }
+        self.mutesAt = nil
+        if !isMuted { toggleMute() }
+    }
+
+    private func refreshDetails() {
+        let current = headsets.reduce(into: [String: Double]()) { $0[$1.uid] = Devices.sampleRate($1.id) }
+        if current != rates { rates = current }
+        if !connected.isEmpty, Date.now >= nextBatteryCheck {
+            nextBatteryCheck = Date.now.addingTimeInterval(Self.batteryInterval)
+            Task { let levels = await Battery.read(); if levels != batteries { batteries = levels } }
+        }
+        if checksForUpdates, Date.now >= nextUpdateCheck {
+            nextUpdateCheck = Date.now.addingTimeInterval(Self.updateInterval)
+            Task {
+                do { newVersion = try await Updates.newer() } catch { Self.log.info("update check failed: \(error.localizedDescription, privacy: .public)") }
+            }
         }
     }
 
@@ -235,15 +386,78 @@ final class DuoModel {
 
     func enableVolumeKeys() { VolumeKeys.askForPermission() }
 
+    // MARK: Extra volume
+
+    private func stopExtraVolume() {
+        extraVolume?.stop()
+        extraVolume = nil
+        isExtraVolumeWorking = false
+    }
+
+    private func restartExtraVolume() {
+        stopExtraVolume()
+        guard wantsExtraVolume, let duo, let clock = inClockOrder.first else { return }
+        do { extraVolume = try ExtraVolume(output: duo, clock: clock) } catch { giveUpExtraVolume(error) }
+    }
+
+    private func updateExtraVolume() {
+        guard let extraVolume else {
+            if wantsExtraVolume, isPlayingToBoth, otherOutput == nil { restartExtraVolume() }
+            return
+        }
+        if extraVolume.ratesChanged { return restartExtraVolume() }
+        // Boost only what goes to the headphones, never sound that was sent elsewhere.
+        if otherOutput != nil { return stopExtraVolume() }
+        do { try extraVolume.update() } catch { return giveUpExtraVolume(error) }
+        if extraVolume.isWorking != isExtraVolumeWorking { isExtraVolumeWorking = extraVolume.isWorking }
+    }
+
+    private func giveUpExtraVolume(_ error: any Error) {
+        wantsExtraVolume = false
+        message = error.localizedDescription
+    }
+
     // MARK: Talking
 
+    /// The mics in use, as keys for the functions below.
+    var activeMics: [String] {
+        switch activeMic {
+        case Self.macMic: [Self.macMic]
+        case Self.bothMics: headsets.map(\.address)
+        default: [activeMic, Self.macMic]
+        }
+    }
+
+    func micShare(_ mic: String) -> Float { micShares[mic] ?? Self.defaultMicShare }
+
+    func setMicShare(_ mic: String, _ share: Float) { micShares = micShares.merging([mic: share]) { $1 } }
+
+    func toggleMic(_ mic: String) { mutedMics = mutedMics.symmetricDifference([mic]) }
+
+    private func updateMicGains() {
+        for (mic, gain) in micGains {
+            gain.value = mutedMics.contains(mic) ? 0 : MicVolume.gain(share: micShare(mic)) * (hasExtraVoices ? ExtraVolume.boost : 1)
+        }
+    }
+
+    private func micGain(_ mic: String) -> MicGain {
+        let gain = micGains[mic] ?? MicGain()
+        micGains[mic] = gain
+        updateMicGains()
+        return gain
+    }
+
     private func askForMic() {
+        #if DEMO
+        isTalking = true
+        #else
         Task {
             if await AVCaptureDevice.requestAccess(for: .audio) { restartTalk() } else {
                 wantsTalk = false
                 message = "Allow the microphone in System Settings › Privacy & Security › Microphone."
             }
         }
+        #endif
     }
 
     private func stopTalk() {
@@ -274,28 +488,32 @@ final class DuoModel {
             }
             return mic.id
         }
-        func add(_ mic: AudioObjectID, to output: AudioObjectID, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
-            paths.append(try TalkPath(mic: mic, output: output, settings: settings, raises: raises, yieldsTo: yieldsTo))
+        func add(_ mic: AudioObjectID, _ key: String, to output: AudioObjectID, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
+            paths.append(try TalkPath(mic: mic, output: output, settings: settings, gain: micGain(key), raises: raises, yieldsTo: yieldsTo))
         }
         if activeMic == Self.bothMics {
             for speaker in headsets {
-                for listener in headsets where listener != speaker { try add(mic(of: speaker), to: listener.id) }
+                for listener in headsets where listener != speaker { try add(mic(of: speaker), speaker.address, to: listener.id) }
             }
             return
         }
         guard let macMic = inputs.first(where: \.isMacMic) else { throw AudioError(action: "Finding the MacBook mic", status: -1) }
-        guard let speaker = headsets.first(where: { $0.address == activeMic }) else { return try add(macMic.id, to: duo) }
+        guard let speaker = headsets.first(where: { $0.address == activeMic }) else { return try add(macMic.id, Self.macMic, to: duo) }
         // The headset's mic goes to the other person and the MacBook mic covers the reply. The MacBook
         // also hears the first voice, so it stays quiet while that person talks.
         let speaking = SpeechFlag()
-        for listener in headsets where listener != speaker { try add(mic(of: speaker), to: listener.id, raises: speaking) }
-        try add(macMic.id, to: speaker.id, yieldsTo: speaking)
+        for listener in headsets where listener != speaker { try add(mic(of: speaker), speaker.address, to: listener.id, raises: speaking) }
+        try add(macMic.id, Self.macMic, to: speaker.id, yieldsTo: speaking)
     }
 
     private func tick() {
         checkOutput()
         readVolumes()
-        let known = headsets.count < 2 ? PairedHeadsets.disconnected().filter { !excluded.contains($0.id) } : []
+        runTimer()
+        updateAwake()
+        refreshDetails()
+        updateExtraVolume()
+        let known = PairedHeadsets.disconnected().filter { !excluded.contains($0.id) }
         if known != paired { paired = known }
         let trusted = keys.start()
         if trusted != hasVolumeKeys { hasVolumeKeys = trusted }
@@ -306,3 +524,31 @@ final class DuoModel {
         }
     }
 }
+
+#if DEMO
+extension DuoModel {
+    /// Fills the panel with sample headphones, for checking the design and taking pictures.
+    func showDemo() {
+        signal(SIGABRT) { _ in _exit(134) } // no crash window while testing
+        DemoPicture.start()
+        excluded = []
+        let sony = AudioDevice(id: 0, uid: "a", name: "WH-1000XM5", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true)
+        let pods = AudioDevice(id: 0, uid: "b", name: "AirPods Pro", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true)
+        connected = [sony, pods]; headsets = connected; volumes = ["a": 0.72, "b": 0.58]
+        batteries = ["a": 100, "b": 64]; rates = ["a": 48000, "b": 48000]
+        isPlayingToBoth = true; paired = []; message = nil
+        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isExtraVolumeWorking = true; settings.voiceLevel = 0.8 }
+        if CommandLine.arguments.contains("three") {
+            connected.append(AudioDevice(id: 0, uid: "c", name: "Beats Studio Pro", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true))
+            headsets = connected; volumes["c"] = 0.65; rates["c"] = 44100; paired = [PairedHeadset(id: "d", name: "AirPods")]
+        }
+        if CommandLine.arguments.contains("one-off") {
+            excluded = ["b"]; connected = [sony, pods]; headsets = [sony]; isPlayingToBoth = false
+        }
+        if CommandLine.arguments.contains("connect") {
+            connected = [sony]; headsets = [sony]; isPlayingToBoth = false; connecting = ["c"]
+            paired = [PairedHeadset(id: "b", name: "AirPods Pro"), PairedHeadset(id: "c", name: "AirPods")]
+        }
+    }
+}
+#endif

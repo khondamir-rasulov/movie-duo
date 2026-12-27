@@ -24,6 +24,53 @@ expect(device("AppleUSBAudioEngine:A:B:1:1", usb).address == device("AppleUSBAud
 expect(device("AppleUSBAudioEngine:A:B:1:1", usb).address != device("AppleUSBAudioEngine:C:D:1:1", usb).address, "two USB headsets differ")
 expect(device("00-11-22-33-44-55:output", bluetooth).address == "00-11-22-33-44-55", "Bluetooth address")
 
+let profile = Data(#"{"SPBluetoothDataType":[{"device_connected":[{"Sony":{"device_address":"00:00:00:00:00:01","device_batteryLevelMain":"70%"}},{"AirPods":{"device_address":"00:00:00:00:00:02","device_batteryLevelLeft":"82%","device_batteryLevelRight":"64%","device_batteryLevelCase":"9%"}},{"Mouse":{"device_address":"00:00:00:00:00:03"}}]}]}"#.utf8)
+let levels = Battery.parse(profile)
+expect(levels["00-00-00-00-00-01"] == 70, "battery of a headset")
+expect(levels["00-00-00-00-00-02"] == 64, "battery of earbuds is the lower ear, not the case")
+expect(levels.count == 2, "no battery, no entry")
+expect(Battery.parse(Data("oops".utf8)).isEmpty, "bad battery data is ignored")
+
+expect(MainClock.order(["a", "b", "c"], main: "b") { $0 } == ["b", "a", "c"], "chosen clock goes first")
+expect(MainClock.order(["a", "b"], main: "gone") { $0 } == ["a", "b"], "missing clock changes nothing")
+expect(MainClock.order(["a", "b"], main: nil) { $0 } == ["a", "b"], "no clock choice keeps the order")
+expect(MainClock.automatic([("a", 44100.0), ("b", 48000.0), ("c", 48000.0)]) { $0.1 }?.0 == "b", "highest sample rate leads, first on a tie")
+expect(MainClock.automatic([(String, Double)]()) { $0.1 } == nil, "no headsets, no clock")
+
+expect(Version.isNewer("v1.10", than: "1.9.3"), "1.10 is newer than 1.9.3")
+expect(!Version.isNewer("v1.2", than: "1.2.0"), "1.2 equals 1.2.0")
+expect(!Version.isNewer("1.1.1", than: "1.2"), "older release is not an update")
+expect(!Version.isNewer("latest", than: "1.2"), "a tag without numbers is not an update")
+
+func tone(_ level: Float, seconds: Double = 1) -> [Float] { (0..<Int(48000 * seconds)).map { level * Float(sin(2 * .pi * 300 * Double($0) / 48000)) } }
+func peak(_ s: ArraySlice<Float>) -> Float { s.reduce(0) { max($0, abs($1)) } }
+func softened(_ level: Float) -> Float {
+    var softener = Softener(sampleRate: 48000), audio = tone(level)
+    audio.withUnsafeMutableBufferPointer { softener.process($0.baseAddress!, count: $0.count) }
+    return peak(audio[24000...])
+}
+expect(abs(softened(0.1) - 0.1) < 0.002, "normal speech is left alone")
+expect(softened(1) < 0.4, "a shout is softened (\(softened(1)))")
+expect(softened(1) > softened(0.5), "louder stays louder")
+var limiter = Limiter(sampleRate: 48000), loud = tone(2)
+loud.withUnsafeMutableBufferPointer { limiter.process($0.baseAddress!, frames: $0.count / 2, channels: 2) }
+expect(peak(loud[0...]) <= Limiter.ceiling + 1e-5, "limiter never passes its ceiling")
+var quiet = tone(0.3); let untouched = quiet; var idle = Limiter(sampleRate: 48000)
+quiet.withUnsafeMutableBufferPointer { idle.process($0.baseAddress!, frames: $0.count / 2, channels: 2) }
+expect(quiet == untouched, "limiter leaves quiet sound alone")
+expect(MicVolume.gain(share: 0) == 0 && MicVolume.gain(share: 0.5) == 3 && MicVolume.gain(share: 1) == 12, "mic slider covers silence to 12x")
+expect(abs(MicVolume.share(gain: MicVolume.gain(share: 0.7)) - 0.7) < 1e-5, "mic slider converts both ways")
+do {
+    let stereo = VoiceRing(inputRate: 48000, outputRate: 48000, channels: 2)
+    var out = [Float](repeating: 0, count: 1024), isRight = true, heard = 0
+    for block in 0..<40 {
+        let input = (0..<512).flatMap { i -> [Float] in let v = Float(block * 512 + i + 1); return [v, -v] }
+        stereo.write(input, count: 512); stereo.read(into: &out, count: 512)
+        for i in 0..<512 where out[2 * i] != 0 { heard += 1; if out[2 * i] != -out[2 * i + 1] { isRight = false } }
+    }
+    expect(isRight && heard > 10000, "stereo stays lined up")
+}
+
 for (inRate, outRate) in [(48000.0, 44100.0), (16000.0, 48000.0), (24000.0, 24000.0)] {
     let ring = VoiceRing(inputRate: inRate, outputRate: outRate)
     var out = [Float](), sent = 0, owed = 0.0

@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 if [ "${1:-}" = "test" ]; then
   say -o build/speech.wav --data-format=LEF32@48000 "Wait, why did he go back into the house? I think she already knows about the letter."
-  xcrun swiftc -O Sources/Logic.swift Sources/VoiceIsolator.swift Sources/Devices.swift Tests/main.swift -o build/tests
+  xcrun swiftc -O Sources/Logic.swift Sources/Loudness.swift Sources/VoiceIsolator.swift Sources/Devices.swift Tests/main.swift -o build/tests
   exec build/tests build/speech.wav
 fi
 APP="build/Movie Duo.app"
@@ -39,10 +39,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MovieDuo</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.1.1</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.entertainment</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Movie Duo lists your paired headphones and connects them for you.</string>
+<key>NSAudioCaptureUsageDescription</key><string>Movie Duo makes the movie louder than the normal maximum. Nothing is recorded.</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Movie Duo plays your voices into both headphones so you can talk during the movie. Nothing is recorded.</string>
 </dict></plist>

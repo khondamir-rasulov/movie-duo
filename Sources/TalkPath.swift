@@ -4,7 +4,7 @@ import Synchronization
 
 /// Slider values shared with the audio threads.
 final class TalkSettings: Sendable {
-    private let gainBits = Atomic<UInt32>(Float(3).bitPattern)
+    let softensLoudVoices = Atomic<Bool>(true)
     private let thresholdBits = Atomic<UInt32>(Float(-45).bitPattern)
     private let holdBits = Atomic<UInt32>(SpeechGate.defaultHoldSeconds.bitPattern)
     var holdSeconds: Float {
@@ -17,13 +17,18 @@ final class TalkSettings: Sendable {
         get { Float(bitPattern: levelBits.load(ordering: .relaxed)) }
         set { levelBits.store(newValue.bitPattern, ordering: .relaxed) }
     }
-    var gain: Float {
-        get { Float(bitPattern: gainBits.load(ordering: .relaxed)) }
-        set { gainBits.store(newValue.bitPattern, ordering: .relaxed) }
-    }
     var thresholdDB: Float {
         get { Float(bitPattern: thresholdBits.load(ordering: .relaxed)) }
         set { thresholdBits.store(newValue.bitPattern, ordering: .relaxed) }
+    }
+}
+
+/// How much one mic is amplified, shared with the audio threads.
+final class MicGain: Sendable {
+    private let bits = Atomic<UInt32>(0)
+    var value: Float {
+        get { Float(bitPattern: bits.load(ordering: .relaxed)) }
+        set { bits.store(newValue.bitPattern, ordering: .relaxed) }
     }
 }
 
@@ -69,7 +74,7 @@ final class TalkPath {
     var ratesChanged: Bool { Devices.sampleRate(mic) != micRate || Devices.sampleRate(output) != outputRate }
 
     /// `raises` is set while this path carries speech; the path is silent while `yieldsTo` is set.
-    init(mic: AudioObjectID, output: AudioObjectID, settings: TalkSettings, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
+    init(mic: AudioObjectID, output: AudioObjectID, settings: TalkSettings, gain: MicGain, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
         self.mic = mic
         self.output = output
         micRate = Devices.sampleRate(mic)
@@ -77,7 +82,7 @@ final class TalkPath {
         guard micRate > 0, outputRate > 0 else { throw AudioError(action: "Reading the sample rate", status: -1) }
         let ring = VoiceRing(inputRate: micRate, outputRate: outputRate)
         do {
-            try startMic(ring, settings, raises, yieldsTo)
+            try startMic(ring, settings, gain, raises, yieldsTo)
             try startOutput(ring)
         } catch {
             stop()
@@ -85,9 +90,9 @@ final class TalkPath {
         }
     }
 
-    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ raises: SpeechFlag?, _ yieldsTo: SpeechFlag?) throws {
+    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ raises: SpeechFlag?, _ yieldsTo: SpeechFlag?) throws {
         let isolator = try VoiceIsolator(sampleRate: micRate)
-        var gate = SpeechGate(sampleRate: micRate)
+        var gate = SpeechGate(sampleRate: micRate), softener = Softener(sampleRate: micRate)
         let block = SampleBlock(), stats = stats
         try check(AudioDeviceCreateIOProcIDWithBlock(&micProc, mic, nil) { _, input, _, _, _ in
             let buffer = input.pointee.mBuffers
@@ -104,7 +109,8 @@ final class TalkPath {
             PathStats.raise(stats.cleanPeak, block.samples, count)
             gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
             raises?.isUp.store(gate.isOpen, ordering: .relaxed)
-            let gain = yieldsTo?.isUp.load(ordering: .relaxed) == true ? 0 : settings.gain
+            if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }
+            let gain = yieldsTo?.isUp.load(ordering: .relaxed) == true ? 0 : micGain.value
             var peak: Float = 0
             for i in 0..<count {
                 block.samples[i] = tanh(block.samples[i] * gain)

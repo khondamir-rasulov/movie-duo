@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.png" alt="Movie Duo playing to a Sony WH-1000XM5 and AirPods Pro, with one volume for both and Whisper Mode on">
+<img src="docs/banner.png" alt="Movie Duo playing to a Sony WH-1000XM5 and AirPods Pro, each with its own volume, and Whisper Mode on">
 
 <br><br>
 
@@ -16,16 +16,28 @@
 
 ## What it does
 
-- **Plays to two pairs of headphones.** Bluetooth, USB or plugged into the headphone jack, in any mix.
-- **Gives you one volume for both.** macOS turns off volume control when you play to two outputs. Movie Duo brings it back and keeps the balance between the two.
+- **Plays to two or more pairs of headphones.** Bluetooth, USB or plugged into the headphone jack, in any mix. Turn each one on or off with a click.
+- **Gives you one volume for all.** macOS turns off volume control when you play to several outputs. Movie Duo brings it back and keeps the balance. Drag across a headset to change only that one.
 - **Lets you talk with noise cancellation on.** Whisper Mode picks up your voices, removes the background noise and plays them into the headphones.
+- **Tames loud voices and quiet movies.** Each mic has its own volume, shouting is softened automatically, and Extra volume makes the movie or the voices up to twice as loud.
+- **Reconnects headphones that drop out.** It keeps trying for 5, 10 or 30 seconds, or not at all.
+- **Shows what matters.** Battery level, sample rate and which headset is the main clock, which you can change with a click.
+- **Suits long evenings.** Keep the screen on while you watch, or set a sleep timer that mutes the sound.
 - **Lives in the menu bar.** Connect headphones, set volumes and pick a microphone from one panel.
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask khondamir-rasulov/tap/movie-duo
+```
+
+Or by hand:
+
 1. [Download the DMG](https://github.com/khondamir-rasulov/movie-duo/releases/latest/download/Movie-Duo.dmg), open it and drag **Movie Duo** to **Applications**.
-2. Open the app. macOS blocks it the first time, because it is not notarized by Apple.
-3. Go to **System Settings › Privacy & Security** and click **Open Anyway**.
+
+Either way, macOS blocks the app the first time, because it is not notarized by Apple. Open it once, then go to **System Settings › Privacy & Security** and click **Open Anyway**.
 
 Needs macOS 15 or later, on Apple Silicon or Intel.
 
@@ -52,8 +64,9 @@ In our tests, macOS delivered sound from only one Bluetooth microphone at a time
 - **Bluetooth:** list your paired headphones and connect them
 - **Microphone:** Whisper Mode
 - **Accessibility** (optional): the keyboard volume keys
+- **System audio recording** (optional): Extra volume for the movie
 
-macOS asks again after each update, because the app is not signed with an Apple Developer ID. Sound is processed on your Mac. Nothing is recorded or sent anywhere.
+macOS asks again after each update, because the app is not signed with an Apple Developer ID. Sound is processed on your Mac. Nothing is recorded or sent anywhere. Once a day the app asks GitHub whether there is a new version; you can turn that off in Settings.
 
 </details>
 

@@ -19,9 +19,7 @@ final class MenuBar: NSObject {
         let actions = PanelActions(openSettings: { [weak self] in self?.close(); openSettings() },
                                    openWindow: { [weak self] in self?.close(); openWindow() },
                                    setPinned: { [weak self] in self?.isPinned = $0 })
-        let host = NSHostingController(rootView: DuoPanel(model: model, actions: actions)
-            .background(.regularMaterial, in: .rect(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.separator)))
+        let host = NSHostingController(rootView: DuoPanel(model: model, actions: actions))
         host.sizingOptions = .preferredContentSize
         panel.contentViewController = host
         panel.level = .statusBar

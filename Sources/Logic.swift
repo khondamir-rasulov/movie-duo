@@ -61,12 +61,15 @@ final class VoiceRing: @unchecked Sendable {
     private let ratio: Double
     private let targetFill: Int
     private let maxFill: Int
+    private let channels: Int
 
-    init(inputRate: Double, outputRate: Double) {
-        storage = .allocate(capacity: capacity)
-        storage.initialize(repeating: 0, count: capacity)
+    /// Counts are in frames; with two channels the samples alternate left and right.
+    init(inputRate: Double, outputRate: Double, channels: Int = 1, waitSeconds: Double = 0.03) {
+        self.channels = channels
+        storage = .allocate(capacity: capacity * channels)
+        storage.initialize(repeating: 0, count: capacity * channels)
         ratio = inputRate / outputRate
-        targetFill = Int(inputRate * 0.03)
+        targetFill = Int(inputRate * waitSeconds)
         maxFill = Int(inputRate * 0.12)
     }
 
@@ -74,7 +77,10 @@ final class VoiceRing: @unchecked Sendable {
 
     func write(_ samples: UnsafePointer<Float>, count: Int) {
         let start = written.load(ordering: .relaxed)
-        for i in 0..<count { storage[(start + i) & (capacity - 1)] = samples[i] }
+        for i in 0..<count {
+            let slot = ((start + i) & (capacity - 1)) * channels
+            for channel in 0..<channels { storage[slot + channel] = samples[i * channels + channel] }
+        }
         written.store(start + count, ordering: .releasing)
     }
 
@@ -86,15 +92,62 @@ final class VoiceRing: @unchecked Sendable {
         if !isPrimed, end - Int(position) >= targetFill + needed { isPrimed = true }
         guard isPrimed, end - Int(position) >= needed else {
             isPrimed = false
-            for i in 0..<count { output[i] = 0 }
+            for i in 0..<(count * channels) { output[i] = 0 }
             return
         }
         for i in 0..<count {
             let index = Int(position)
             let fraction = Float(position - Double(index))
-            let a = storage[index & (capacity - 1)], b = storage[(index + 1) & (capacity - 1)]
-            output[i] = a + (b - a) * fraction
+            let here = (index & (capacity - 1)) * channels, next = ((index + 1) & (capacity - 1)) * channels
+            for channel in 0..<channels {
+                let a = storage[here + channel], b = storage[next + channel]
+                output[i * channels + channel] = a + (b - a) * fraction
+            }
             position += ratio
         }
+    }
+}
+
+/// Battery levels from macOS's Bluetooth report, by lowercase address ("00-11-22-33-44-55").
+enum Battery {
+    private static let ears = ["device_batteryLevelLeft", "device_batteryLevelRight"]
+
+    static func parse(_ report: Data) -> [String: Int] {
+        guard let root = try? JSONSerialization.jsonObject(with: report) as? [String: Any],
+              let controllers = root["SPBluetoothDataType"] as? [[String: Any]] else { return [:] }
+        let devices = controllers.flatMap { $0["device_connected"] as? [[String: [String: Any]]] ?? [] }.flatMap(\.values)
+        return devices.reduce(into: [:]) { levels, device in
+            func level(_ key: String) -> Int? { (device[key] as? String).flatMap { Int($0.filter(\.isNumber)) } }
+            guard let address = device["device_address"] as? String,
+                  let lowest = level("device_batteryLevelMain") ?? ears.compactMap(level).min() else { return }
+            levels[address.lowercased().replacingOccurrences(of: ":", with: "-")] = lowest
+        }
+    }
+}
+
+/// The first device in a joined output sets the timing; the others are adjusted to follow it.
+enum MainClock {
+    static func order<Item>(_ items: [Item], main: String?, id: (Item) -> String) -> [Item] {
+        items.filter { id($0) == main } + items.filter { id($0) != main }
+    }
+
+    /// The highest sample rate leads, so no headset is held back; ties go to the first.
+    static func automatic<Item>(_ items: [Item], rate: (Item) -> Double) -> Item? {
+        items.reduce(nil) { best, item in best.map { rate(item) > rate($0) ? item : $0 } ?? item }
+    }
+}
+
+enum Version {
+    static func isNewer(_ tag: String, than current: String) -> Bool {
+        let new = numbers(tag), old = numbers(current)
+        for i in 0..<max(new.count, old.count) {
+            let a = i < new.count ? new[i] : 0, b = i < old.count ? old[i] : 0
+            if a != b { return a > b }
+        }
+        return false
+    }
+
+    private static func numbers(_ version: String) -> [Int] {
+        version.split(separator: ".").map { Int($0.filter(\.isNumber)) ?? 0 }
     }
 }

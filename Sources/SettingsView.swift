@@ -15,12 +15,12 @@ struct SettingsView: View {
             Tab("Permissions", systemImage: "hand.raised") { PermissionSettings(model: model) }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 360)
+        .frame(width: 460, height: 420)
     }
 }
 
 private struct GeneralSettings: View {
-    let model: DuoModel
+    @Bindable var model: DuoModel
     let appearanceChanged: () -> Void
     @AppStorage(Appearance.menuBarKey) private var showsMenuBarIcon = true
     @AppStorage(Appearance.dockKey) private var showsDockIcon = true
@@ -38,6 +38,16 @@ private struct GeneralSettings: View {
                     .onChange(of: showsDockIcon) { appearanceChanged(); NSApp.activate() }
             }
             .onChange(of: showsMenuBarIcon) { appearanceChanged() }
+            Section {
+                Toggle(isOn: $model.keepsAwake) {
+                    Text("Keep the screen on")
+                    Text("While Movie Duo is playing, until you mute")
+                }
+                Toggle(isOn: $model.checksForUpdates) {
+                    Text("Check for updates")
+                    Text("Asks GitHub once a day. You decide when to download.")
+                }
+            }
             Section {
                 LabeledContent {
                     Button("Reset") { model.resetVoice(); showsMenuBarIcon = true; showsDockIcon = true }
@@ -59,7 +69,7 @@ private struct GeneralSettings: View {
 }
 
 private struct HeadphoneSettings: View {
-    let model: DuoModel
+    @Bindable var model: DuoModel
     @State private var known: [PairedHeadset] = []
 
     var body: some View {
@@ -67,12 +77,20 @@ private struct HeadphoneSettings: View {
             Section {
                 ForEach(known) { headset in
                     Toggle(headset.name, isOn: Binding(get: { !model.excluded.contains(headset.id) },
-                                                       set: { model.setIncluded(headset, $0) }))
+                                                       set: { model.setIncluded(headset.id, $0) }))
                 }
             } header: {
                 Text("Use with Movie Duo")
             } footer: {
                 Text("Movie Duo ignores headphones and speakers that are turned off here.").foregroundStyle(.secondary)
+            }
+            Section {
+                Picker(selection: $model.reconnectSeconds) {
+                    ForEach(DuoModel.reconnectChoices, id: \.self) { Text($0 == 0 ? "Off" : "For \($0) seconds").tag($0) }
+                } label: {
+                    Text("Reconnect if one drops out")
+                    Text("Turn this off if you often switch headphones to your phone")
+                }
             }
         }
         .onAppear {
@@ -89,7 +107,10 @@ private struct VoiceSettings: View {
         Form {
             Section { MicPicker(model: model) }
             Section {
-                LabeledContent("Voice volume") { Slider(value: $model.voiceGain, in: DuoModel.gainRange) }
+                Toggle(isOn: $model.softensLoudVoices) {
+                    Text("Soften loud voices")
+                    Text("Turns someone down when they shout or sit close to the mic")
+                }
                 LabeledContent {
                     Slider(value: $model.sensitivity, in: DuoModel.sensitivityRange)
                 } label: {
@@ -99,8 +120,8 @@ private struct VoiceSettings: View {
                 LabeledContent {
                     Slider(value: $model.holdSeconds, in: DuoModel.holdRange)
                 } label: {
-                    Text("Pause before muting")
-                    Text("\(model.holdSeconds, format: .number.precision(.fractionLength(1))) seconds after you stop talking")
+                    Text("Keep listening")
+                    Text("\(model.holdSeconds, format: .number.precision(.fractionLength(1))) seconds after your last word, so short pauses aren’t cut off")
                 }
             }
         }
@@ -113,7 +134,7 @@ struct MicPicker: View {
     var body: some View {
         Picker("Microphone", selection: Binding(get: { model.activeMic }, set: { model.micChoice = $0 })) {
             Text("MacBook only").tag(DuoModel.macMic)
-            if model.canUseBothMics { Text("Both headphone mics").tag(DuoModel.bothMics) }
+            if model.canUseBothMics { Text(model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics").tag(DuoModel.bothMics) }
             ForEach(model.headsets.filter { model.headsetsWithMic.contains($0.address) }, id: \.uid) {
                 Text("\(shortName($0.name)) + MacBook").tag($0.address)
             }
@@ -145,8 +166,9 @@ private struct PermissionSettings: View {
                 }
                 row("Accessibility", "Needed for the keyboard volume keys", pane: "Accessibility", isAllowed: AXIsProcessTrusted()) {
                     model.enableVolumeKeys()
-                    return true
+                    return false // macOS often skips its own prompt, so open the page as well
                 }
+                row("System audio", "Needed for Extra volume. macOS asks when you turn it on.", pane: "ScreenCapture", isAllowed: model.isExtraVolumeWorking)
             }
         }
     }

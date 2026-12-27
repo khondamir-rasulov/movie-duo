@@ -8,6 +8,14 @@ final class VolumeKeys {
     private var tap: CFMachPort?
 
     static func askForPermission() {
+        // After an update macOS keeps the old build's entry, which looks allowed but isn't, and stops asking.
+        // Clearing this app's own entry makes the question appear again.
+        if let app = Bundle.main.bundleIdentifier {
+            let reset = Process()
+            reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            reset.arguments = ["reset", "Accessibility", app]
+            do { try reset.run(); reset.waitUntilExit() } catch { NSLog("MovieDuo: clearing the old permission failed: %@", error.localizedDescription) }
+        }
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
