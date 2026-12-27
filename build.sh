@@ -39,16 +39,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MovieDuo</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.1.1</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.entertainment</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Movie Duo lists your paired headphones and connects them for you.</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Movie Duo plays your voices into both headphones so you can talk during the movie. Nothing is recorded.</string>
 </dict></plist>
 PLIST
-# A fixed requirement lets macOS keep the granted permissions after a rebuild.
-codesign --force --sign - -r='designated => identifier "uz.rasulov.movieduo"' "$APP"
+# Ad-hoc signing ties granted permissions to this exact build, so macOS asks again after an update.
+# Don't loosen that with a custom requirement: any app using the same identifier would inherit them.
+codesign --force --sign - "$APP"
 echo "Built $APP"
 if [ "${1:-}" = "install" ]; then
   osascript -e 'if application id "uz.rasulov.movieduo" is running then quit application id "uz.rasulov.movieduo"' 2>/dev/null || true

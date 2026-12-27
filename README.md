@@ -36,6 +36,8 @@ Tested with AirPods Pro and a Sony WH-1000XM5 over Bluetooth on Apple Silicon. W
 - **Microphone:** Whisper Mode.
 - **Accessibility** (optional): the keyboard volume keys.
 
+macOS asks for these again after each update, because the app is not signed with an Apple Developer ID.
+
 Sound is processed on your Mac. Nothing is recorded or sent anywhere.
 
 ## Build from source
