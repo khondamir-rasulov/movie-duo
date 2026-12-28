@@ -113,6 +113,25 @@ expect(abs(firstHeard - 0.12) < 0.02 && slowOut[24000...].allSatisfy { $0 > 0 },
 expect(HighStereo.isGood(profile: HighStereo.voice, rate: 48000) && !HighStereo.isGood(profile: HighStereo.voice, rate: 24000)
     && !HighStereo.isGood(profile: HighStereo.voice, rate: 16000) && HighStereo.isGood(profile: HighStereo.music, rate: 44100), "only full quality counts as good")
 
+func hex(_ text: String) -> Data { Data(text.split(separator: " ").map { UInt8($0, radix: 16)! }) }
+expect(AccessoryLink.request(.keepAlive) == hex("10 00 05 08 37 ba 03 00") && AccessoryLink.reply(55) == hex("10 00 04 08 37 4a 00"), "keep-alive matches a real headset")
+expect(AccessoryLink.provideSpeech(dialog: 1) == hex("10 00 08 08 0a 52 04 0a 02 08 01"), "asking for the mic is encoded right")
+var reader = AccessoryLink.Reader(), events: [AccessoryLink.Event] = []
+for byte in hex("fe 03 01 00") + Data(count: 16) + hex("10 00 05 08 37 ba 03 00 10 00 12 08 0b 5a 0e 0a 04 08 01 10 03 12 02 08 03 1a 02 08 01 10 80 02 ad 00") {
+    events += reader.add(Data([byte]))
+}
+expect(events.count == 4 && events.first == .version && events.last == .voice(hex("ad 00")), "messages survive arriving byte by byte")
+if events.count == 4, case .request(11, let body) = events[2] {
+    expect(AccessoryLink.codec(in: body) == .msbc && AccessoryLink.dialog(inStartSpeech: body) == 1, "start of speech names its codec and turn")
+} else { expect(false, "start of speech is recognised") }
+var broken = AccessoryLink.Reader()
+expect(broken.add(hex("10 00 03 08 0b 5a")).isEmpty && broken.add(hex("10 00 05 08 37 ba 03 00")).count == 1, "a broken message is skipped")
+let coded = try Data(contentsOf: URL(fileURLWithPath: "Tests/voice.msbc")), known = try Data(contentsOf: URL(fileURLWithPath: "Tests/voice.f32"))
+var msbc = MSBCDecoder()
+let decoded = stride(from: 0, to: coded.count, by: 101).flatMap { msbc.decode(coded.subdata(in: $0..<min($0 + 101, coded.count))) }
+let wantedVoice = known.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+expect(decoded.count == wantedVoice.count && zip(decoded, wantedVoice).allSatisfy { abs($0 - $1) < 0.001 }, "mSBC voice matches ffmpeg")
+
 let speechFile = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[1]))
 let speechBuffer = AVAudioPCMBuffer(pcmFormat: speechFile.processingFormat, frameCapacity: AVAudioFrameCount(speechFile.length))!
 try speechFile.read(into: speechBuffer)
