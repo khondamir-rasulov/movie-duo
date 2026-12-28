@@ -43,6 +43,8 @@ Needs macOS 15 or later, on Apple Silicon or Intel.
 
 ## Whisper Mode microphones
 
+Pick one in the panel under Whisper Mode, or in Settings › Voice.
+
 | Choice | Movie quality | Good to know |
 |---|---|---|
 | **MacBook only** (default) | Full | You hear your own voice slightly late |

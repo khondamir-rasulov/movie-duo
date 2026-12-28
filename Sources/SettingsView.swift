@@ -128,20 +128,22 @@ private struct VoiceSettings: View {
     }
 }
 
+/// Which mics Whisper Mode uses. The panel leaves the notes out to stay short.
 struct MicPicker: View {
     @Bindable var model: DuoModel
+    var showsNotes = true
 
     var body: some View {
         Picker("Microphone", selection: Binding(get: { model.activeMic }, set: { model.micChoice = $0 })) {
             Text("MacBook only").tag(DuoModel.macMic)
             if model.canUseBothMics {
-                Text((model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics") + (model.headsets.allSatisfy(model.keepsQuality) ? " (best for talking)" : "")).tag(DuoModel.bothMics)
+                Text((model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics") + (showsNotes && model.headsets.allSatisfy(model.keepsQuality) ? " (best for talking)" : "")).tag(DuoModel.bothMics)
             }
             ForEach(model.headsets.filter { model.headsetsWithMic.contains($0.address) }, id: \.uid) {
                 Text("\(shortName($0.name)) + MacBook").tag($0.address)
             }
         }
-        if !notes.isEmpty { Text(notes.joined(separator: "\n")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        if showsNotes, !notes.isEmpty { Text(notes.joined(separator: "\n")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
     }
 
     /// What changes on each Bluetooth headset whose own mic is on.

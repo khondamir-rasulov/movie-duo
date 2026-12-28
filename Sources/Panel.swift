@@ -157,6 +157,7 @@ private struct WhisperCard: View {
                 Toggle("Whisper Mode", isOn: $model.wantsTalk).labelsHidden().toggleStyle(.switch).tint(Brand.sky)
             }
             if model.wantsTalk {
+                MicPicker(model: model, showsNotes: false)
                 ForEach(model.activeMics, id: \.self) { mic in tile(for: mic) }
                 ExtraVolumeButton(isOn: $model.hasExtraVoices, help: "Makes voices up to twice as loud")
                 Picker("Movie while talking", selection: $model.movieDuck) {

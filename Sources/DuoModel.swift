@@ -155,6 +155,13 @@ final class DuoModel {
     private var isSwitching = false
     private static let qualityCheckDelay: TimeInterval = 3
     private static let silentMicDelay: TimeInterval = 10
+    /// True while a headset that another device was using is the only output, which makes macOS take it back.
+    private var isClaiming = false
+    private var claims = 0
+    private var claimedAt = Date.distantPast
+    private static let claimTime = Duration.seconds(1.5)
+    private static let maxClaims = 2
+    private static let claimResetTime: TimeInterval = 60
     private var pendingSync: Task<Void, Never>?
     private var reconnects: [String: Task<Void, Never>] = [:]
     /// Name of the headset that dropped out and is being called back.
@@ -409,6 +416,32 @@ final class DuoModel {
         if other != otherOutput { otherOutput = other }
     }
 
+    /// AirPods can stay with an iPhone while they are connected to the Mac, and then play nothing from it.
+    /// Playing to the joined output doesn't take them back, but choosing them as the output does.
+    private func claimHeadsets() {
+        guard duo != nil, !isClaiming, otherOutput == nil else { return }
+        guard let lost = headsets.first(where: { HighStereo.profile($0.id) == HighStereo.otherDevice }) else {
+            if Date.now.timeIntervalSince(claimedAt) > Self.claimResetTime { claims = 0 }
+            return
+        }
+        guard claims < Self.maxClaims else {
+            let note = "\(shortName(lost.name)) is being used by another device. Stop the sound there, or disconnect it from your phone."
+            if message != note { message = note }
+            return
+        }
+        claims += 1
+        claimedAt = .now
+        isClaiming = true
+        Self.log.info("taking a headset back from another device, try \(self.claims, privacy: .public)")
+        do { try Devices.setDefaultOutput(lost.id) } catch { message = error.localizedDescription }
+        Task {
+            try? await Task.sleep(for: Self.claimTime)
+            isClaiming = false
+            takeOutput()
+            restartTalk()
+        }
+    }
+
     func isIncluded(_ headset: AudioDevice) -> Bool { !excluded.contains(headset.address.lowercased()) }
 
     /// `id` is a lowercase address.
@@ -642,6 +675,10 @@ final class DuoModel {
     private func restartTalk() {
         guard !isSwitching else { return } // runs again when the headset is ready
         let wanted = wantedHighStereo
+        if let wanted, highStereo == nil, HighStereo.profile(wanted.id) == HighStereo.otherDevice {
+            claimHeadsets()
+            if isClaiming { return } // runs again when the headset is back
+        }
         if wanted?.address != highStereo?.address { return switchHighStereo(to: wanted) }
         guard wantsTalk, let duo, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return stopTalk() }
         do {
@@ -694,7 +731,8 @@ final class DuoModel {
 
     private func tick() {
         guard !isSwitching else { return }
-        checkOutput()
+        claimHeadsets()
+        if !isClaiming { checkOutput() }
         readVolumes()
         runTimer()
         updateAwake()
