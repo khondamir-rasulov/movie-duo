@@ -95,6 +95,24 @@ for (inRate, outRate) in [(48000.0, 44100.0), (16000.0, 48000.0), (24000.0, 2400
     expect(abs(hz - 440) < 6 && abs(db(tail) + 3) < 0.5, "ring \(Int(inRate))→\(Int(outRate)) keeps pitch (\(hz) Hz)")
 }
 
+// A headset wearer's own voice reaches the MacBook mic before the headset's mic reports it.
+var talkGate = SpeechGate(sampleRate: 48000), talkBlock = [Float](repeating: 0.2, count: 480)
+talkGate.process(&talkBlock, count: 480, thresholdDB: -45)
+expect(talkGate.isSpeaking && talkGate.isOpen, "speech is noticed at once")
+for _ in 0..<30 { talkBlock = [Float](repeating: 0, count: 480); talkGate.process(&talkBlock, count: 480, thresholdDB: -45) }
+expect(!talkGate.isSpeaking && talkGate.isOpen, "the other person can answer while the gate still holds")
+var ownVoice = OwnVoiceMute(sampleRate: 48000)
+let muted = (0..<4800).map { _ in ownVoice.next(isWearerSpeaking: true) }.last!
+let reopened = (0..<9600).map { _ in ownVoice.next(isWearerSpeaking: false) }.last!
+expect(muted == 0 && reopened == 1, "own voice is removed, then the other voice comes back")
+let slowRing = VoiceRing(inputRate: 48000, outputRate: 48000, waitSeconds: 0.12)
+var slowOut: [Float] = [], slowChunk = [Float](repeating: 0, count: 480)
+for _ in 0..<100 { slowRing.write([Float](repeating: 1, count: 480), count: 480); slowRing.read(into: &slowChunk, count: 480); slowOut += slowChunk }
+let firstHeard = Double(slowOut.firstIndex { $0 > 0 } ?? 0) / 48000
+expect(abs(firstHeard - 0.12) < 0.02 && slowOut[24000...].allSatisfy { $0 > 0 }, "a longer wait delays the voice without gaps (\(firstHeard) s)")
+expect(HighStereo.isGood(profile: HighStereo.voice, rate: 48000) && !HighStereo.isGood(profile: HighStereo.voice, rate: 24000)
+    && !HighStereo.isGood(profile: HighStereo.voice, rate: 16000) && HighStereo.isGood(profile: HighStereo.music, rate: 44100), "only full quality counts as good")
+
 let speechFile = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[1]))
 let speechBuffer = AVAudioPCMBuffer(pcmFormat: speechFile.processingFormat, frameCapacity: AVAudioFrameCount(speechFile.length))!
 try speechFile.read(into: speechBuffer)

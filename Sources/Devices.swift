@@ -36,7 +36,7 @@ enum Devices {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func read<T>(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
+    static func read<T>(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
                                 _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, initial: T) -> T? {
         var property = address(selector, scope), value = initial, size = UInt32(MemoryLayout<T>.size)
         return withUnsafeMutablePointer(to: &value) {
@@ -66,6 +66,9 @@ enum Devices {
                         hasOutput: hasStreams($0, kAudioObjectPropertyScopeOutput))
         }
     }
+
+    /// True while any app plays to or records from the device.
+    static func isRunning(_ id: AudioObjectID) -> Bool { read(id, kAudioDevicePropertyDeviceIsRunningSomewhere, initial: UInt32(0)) == 1 }
 
     static func sampleRate(_ id: AudioObjectID) -> Double { read(id, kAudioDevicePropertyNominalSampleRate, initial: 0.0) ?? 0 }
 

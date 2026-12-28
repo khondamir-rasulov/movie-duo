@@ -26,12 +26,16 @@ struct SpeechGate {
     static let releaseSeconds: Float = 0.15
 
     private let sampleRate: Float
+    private static let speakingSeconds: Float = 0.2
     private var holdLeft: Float = 0
+    private var speakingLeft: Float = 0
     private var gain: Float = 0
 
     init(sampleRate: Double) { self.sampleRate = Float(sampleRate) }
 
     var isOpen: Bool { holdLeft > 0 }
+    /// Ends sooner than `isOpen`, so someone else can answer without waiting for the gate to close.
+    var isSpeaking: Bool { speakingLeft > 0 }
 
     mutating func process(_ samples: UnsafeMutablePointer<Float>, count: Int, thresholdDB: Float,
                           holdSeconds: Float = defaultHoldSeconds) {
@@ -39,7 +43,9 @@ struct SpeechGate {
         var sum: Float = 0
         for i in 0..<count { sum += samples[i] * samples[i] }
         let levelDB = 10 * log10(sum / Float(count) + 1e-12)
-        holdLeft = levelDB > thresholdDB ? holdSeconds : max(0, holdLeft - Float(count) / sampleRate)
+        let isLoud = levelDB > thresholdDB, elapsed = Float(count) / sampleRate
+        holdLeft = isLoud ? holdSeconds : max(0, holdLeft - elapsed)
+        speakingLeft = isLoud ? Self.speakingSeconds : max(0, speakingLeft - elapsed)
         let target: Float = isOpen ? 1 : 0
         let seconds = isOpen ? Self.attackSeconds : Self.releaseSeconds
         let step = 1 / (seconds * sampleRate)
@@ -50,9 +56,29 @@ struct SpeechGate {
     }
 }
 
+/// Silences the MacBook mic for the headset wearer who is speaking, so they don't hear themselves.
+struct OwnVoiceMute {
+    /// How long the MacBook's sound waits, so a Bluetooth mic can report its wearer first.
+    static let waitSeconds = 0.12
+    private static let closeSeconds: Float = 0.01, openSeconds: Float = 0.08
+    private let closeStep: Float, openStep: Float
+    private var gain: Float = 1
+
+    init(sampleRate: Double) {
+        closeStep = 1 / (Self.closeSeconds * Float(sampleRate))
+        openStep = 1 / (Self.openSeconds * Float(sampleRate))
+    }
+
+    mutating func next(isWearerSpeaking: Bool) -> Float {
+        gain = isWearerSpeaking ? max(0, gain - closeStep) : min(1, gain + openStep)
+        return gain
+    }
+}
+
 /// Lock-free single-writer, single-reader audio queue. The reader resamples and
 /// absorbs clock drift between the microphone and the headphones.
 final class VoiceRing: @unchecked Sendable {
+    private static let slackSeconds = 0.09
     private let capacity = 1 << 16
     private let storage: UnsafeMutablePointer<Float>
     private let written = Atomic<Int>(0)
@@ -70,7 +96,7 @@ final class VoiceRing: @unchecked Sendable {
         storage.initialize(repeating: 0, count: capacity * channels)
         ratio = inputRate / outputRate
         targetFill = Int(inputRate * waitSeconds)
-        maxFill = Int(inputRate * 0.12)
+        maxFill = Int(inputRate * (waitSeconds + Self.slackSeconds))
     }
 
     deinit { storage.deallocate() }

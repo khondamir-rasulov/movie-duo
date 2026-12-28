@@ -138,6 +138,14 @@ final class DuoModel {
     private var repairs = 0
     private static let micSettleTime: TimeInterval = 15
     private static let maxRepairs = 2
+    /// Addresses of the headsets that can play in full quality with their own mic on.
+    private(set) var highStereoHeadsets: Set<String> = []
+    /// The headset that is in that mode now.
+    private var highStereo: AudioDevice?
+    /// True while a headset changes mode. The joined output is gone for that moment.
+    private var isSwitching = false
+    private static let qualityCheckDelay: TimeInterval = 3
+    private static let silentMicDelay: TimeInterval = 10
     private var pendingSync: Task<Void, Never>?
     private var reconnects: [String: Task<Void, Never>] = [:]
     /// Name of the headset that dropped out and is being called back.
@@ -200,6 +208,7 @@ final class DuoModel {
     }
 
     private func syncDevices() {
+        guard !isSwitching else { return scheduleSync() }
         let all = Devices.all(), micBefore = activeMic
         let dropped = headsets.filter { old in old.isBluetooth && joined.contains(old.uid) && !all.contains { $0.uid == old.uid } }
         connected = all.filter(\.isHeadset).sorted { $0.uid < $1.uid }
@@ -212,6 +221,7 @@ final class DuoModel {
         nextBatteryCheck = .distantPast
         let addresses = Set(headsets.map(\.address))
         headsetsWithMic = Set(all.filter(\.hasInput).map(\.address)).intersection(addresses)
+        highStereoHeadsets = Set(headsets.filter { $0.isBluetooth && HighStereo.isSupported($0.id) }.map(\.address))
         readVolumes()
         let wanted = wantsBoth && headsets.count >= 2 ? inClockOrder.map(\.uid) : []
         if wanted == joined {
@@ -232,6 +242,10 @@ final class DuoModel {
         Self.log.info("a headset came back as a new device, joining again")
         if isMicFresh { repairs += 1 }
         if repairs > Self.maxRepairs, let headset = headsets.first(where: { $0.address == activeMic }) { giveUpMic(of: headset) }
+        if let old = highStereo {
+            // A headset that reconnected has usually fallen back to its normal mode, so set it up again.
+            highStereo = headsets.first { $0.address == old.address && HighStereo.profile($0.id) == HighStereo.voice }
+        }
         stopMovieSound()
         // Paths into the old output end with it; paths between headsets keep running.
         paths.filter { $0.route.output == duo }.forEach { $0.stop() }
@@ -251,10 +265,74 @@ final class DuoModel {
     }
 
     /// Goes back to the MacBook mic when a headset can't play the movie with its own mic on.
-    private func giveUpMic(of headset: AudioDevice) {
-        Self.log.info("giving up on a headset mic")
+    private func giveUpMic(of headset: AudioDevice, because reason: String = "stopped playing when its mic turned on") {
+        Self.log.info("giving up on a headset mic: \(reason, privacy: .public)")
         micChoice = Self.macMic
-        message = "\(shortName(headset.name)) stopped playing when its mic turned on, so Movie Duo went back to the MacBook mic."
+        message = "\(shortName(headset.name)) \(reason), so Movie Duo went back to the MacBook mic."
+    }
+
+    // MARK: Full quality with a headset's mic on
+
+    /// The headset that should be in high stereo now, if any.
+    private var wantedHighStereo: AudioDevice? {
+        guard wantsTalk, duo != nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return nil }
+        return headsets.first { highStereoHeadsets.contains($0.address) && (activeMic == $0.address || activeMic == Self.bothMics) }
+    }
+
+    /// The headset has to be idle while it changes, so the movie plays on the other one meanwhile.
+    private func switchHighStereo(to wanted: AudioDevice?) {
+        guard !isSwitching, let headset = highStereo ?? wanted else { return }
+        isSwitching = true
+        stopTalk()
+        stopMovieSound()
+        if otherOutput == nil, let other = headsets.first(where: { $0.address != headset.address }) { try? Devices.setDefaultOutput(other.id) }
+        Devices.destroyDuo()
+        duo = nil
+        let isLeaving = highStereo != nil, volume = Devices.volume(headset.id), mic = micDevice(of: headset)
+        highStereo = nil
+        Task {
+            let problem = await Task.detached { () -> (any Error)? in
+                if isLeaving { HighStereo.leave(headset.id, mic: mic) } else {
+                    do { try HighStereo.enter(headset.id) } catch { return error }
+                }
+                // Each mode has its own volume, and nothing plays yet, so nobody hears the jump.
+                if let volume { Devices.setVolume(headset.id, volume) }
+                return nil
+            }.value
+            Self.log.info("high stereo \(isLeaving ? "off" : "on"): \(problem.map { "\($0)" } ?? "ok", privacy: .public), \(Devices.sampleRate(headset.id), privacy: .public) Hz")
+            if !isLeaving, problem == nil { highStereo = headset }
+            if let problem { giveUpMic(of: headset, because: Self.explain(problem)) }
+            micOpenedAt = .distantPast
+            joinedIDs = [] // makes the sync below join them again
+            isSwitching = false
+            sync()
+        }
+    }
+
+    private static func explain(_ problem: any Error) -> String {
+        switch problem as? HighStereo.Problem {
+        case .blockedByBluetoothInput: "can’t use its mic in full quality while a Bluetooth mouse, keyboard or controller is connected"
+        case .usedByOtherDevice: "is being used by another device"
+        default: "couldn’t keep full quality with its mic on"
+        }
+    }
+
+    private func micDevice(of headset: AudioDevice) -> AudioObjectID? { Devices.all().first { $0.hasInput && $0.address == headset.address }?.id }
+
+    /// Never trades the movie's quality for a mic when the headset can do both, and never keeps a dead mic.
+    private func checkHeadsetMic() {
+        let openFor = Date.now.timeIntervalSince(micOpenedAt)
+        if let highStereo, isTalking, openFor > Self.qualityCheckDelay {
+            let rate = Devices.sampleRate(highStereo.id)
+            if !HighStereo.isGood(profile: HighStereo.profile(highStereo.id), rate: rate) {
+                Self.log.info("high stereo lost, now \(rate, privacy: .public) Hz")
+                return giveUpMic(of: highStereo, because: Self.explain(HighStereo.Problem.refused))
+            }
+        }
+        guard openFor > Self.silentMicDelay, openFor < Self.silentMicDelay * 2,
+              let silent = paths.first(where: { $0.route.key != Self.macMic && !$0.hasHeardMic }),
+              let headset = headsets.first(where: { $0.address == silent.route.key }) else { return }
+        giveUpMic(of: headset, because: "sent no sound from its mic")
     }
 
     private func join() {
@@ -282,6 +360,8 @@ final class DuoModel {
             Devices.destroyDuo()
             if wasDefault, let old = Devices.all().first(where: { $0.uid == previousOutputUID }) { try? Devices.setDefaultOutput(old.id) }
         }
+        if let highStereo { HighStereo.leave(highStereo.id, mic: micDevice(of: highStereo)) }
+        highStereo = nil
         duo = nil
         joined = []
         joinedIDs = []
@@ -523,6 +603,9 @@ final class DuoModel {
     /// Starts the voice paths that are needed and keeps the ones that already run, because closing
     /// and reopening a Bluetooth mic makes its headset drop the movie for a moment.
     private func restartTalk() {
+        guard !isSwitching else { return } // runs again when the headset is ready
+        let wanted = wantedHighStereo
+        if wanted?.address != highStereo?.address { return switchHighStereo(to: wanted) }
         guard wantsTalk, let duo, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return stopTalk() }
         do {
             let routes = try routes(to: duo)
@@ -567,6 +650,7 @@ final class DuoModel {
     }
 
     private func tick() {
+        guard !isSwitching else { return }
         checkOutput()
         readVolumes()
         runTimer()
@@ -582,6 +666,7 @@ final class DuoModel {
             Self.log.info("rates changed, rebuilding voice paths")
             restartTalk()
         }
+        checkHeadsetMic()
     }
 }
 
@@ -597,7 +682,7 @@ extension DuoModel {
         connected = [sony, pods]; headsets = connected; volumes = ["a": 0.72, "b": 0.58]
         batteries = ["a": 100, "b": 64]; rates = ["a": 48000, "b": 48000]
         isPlayingToBoth = true; paired = []; message = nil
-        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isMovieSoundWorking = true; settings.voiceLevel = 0.8 }
+        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; highStereoHeadsets = ["b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isMovieSoundWorking = true; settings.voiceLevel = 0.8 }
         if CommandLine.arguments.contains("three") {
             connected.append(AudioDevice(id: 0, uid: "c", name: "Beats Studio Pro", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true))
             headsets = connected; volumes["c"] = 0.65; rates["c"] = 44100; paired = [PairedHeadset(id: "d", name: "AirPods")]

@@ -40,6 +40,7 @@ final class SpeechFlag: Sendable {
 /// Levels along one voice path, for finding where a voice gets lost.
 final class PathStats: Sendable {
     let micCalls = Atomic<Int>(0), outputCalls = Atomic<Int>(0), errors = Atomic<Int>(0)
+    let hasHeardMic = Atomic<Bool>(false)
     let rawPeak = Atomic<UInt32>(0), cleanPeak = Atomic<UInt32>(0), playedPeak = Atomic<UInt32>(0)
 
     static func raise(_ peak: borrowing Atomic<UInt32>, _ samples: UnsafePointer<Float>, _ count: Int) {
@@ -81,6 +82,9 @@ final class TalkPath {
 
     var summary: String { "\(mic)@\(Int(micRate)) → \(output)@\(Int(outputRate)): \(stats.summary())" }
 
+    /// A mic that works always has a little noise; a dead one sends exact zeros or nothing.
+    var hasHeardMic: Bool { stats.hasHeardMic.load(ordering: .relaxed) }
+
     /// Bluetooth headsets change rate when their mic opens; the owner then rebuilds the path.
     var ratesChanged: Bool { Devices.sampleRate(mic) != micRate || Devices.sampleRate(output) != outputRate }
 
@@ -91,18 +95,18 @@ final class TalkPath {
         micRate = Devices.sampleRate(route.mic)
         outputRate = Devices.sampleRate(route.output)
         guard micRate > 0, outputRate > 0 else { throw AudioError(action: "Reading the sample rate", status: -1) }
-        let ring = VoiceRing(inputRate: micRate, outputRate: outputRate)
+        let ring = yieldsTo == nil ? VoiceRing(inputRate: micRate, outputRate: outputRate)
+            : VoiceRing(inputRate: micRate, outputRate: outputRate, waitSeconds: OwnVoiceMute.waitSeconds)
         do {
-            try startMic(ring, settings, gain, movie, raises, yieldsTo)
-            try startOutput(ring)
+            try startMic(ring, settings, gain, movie, raises)
+            try startOutput(ring, yieldsTo)
         } catch {
             stop()
             throw error
         }
     }
 
-    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ movie: MovieLevels,
-                          _ raises: SpeechFlag?, _ yieldsTo: SpeechFlag?) throws {
+    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ movie: MovieLevels, _ raises: SpeechFlag?) throws {
         let isolator = try VoiceIsolator(sampleRate: micRate)
         var gate = SpeechGate(sampleRate: micRate), softener = Softener(sampleRate: micRate)
         let block = SampleBlock(), stats = stats
@@ -111,7 +115,9 @@ final class TalkPath {
             guard let data = buffer.mData?.assumingMemoryBound(to: Float.self), buffer.mNumberChannels > 0 else { return }
             let channels = Int(buffer.mNumberChannels)
             let count = min(Int(buffer.mDataByteSize) / 4 / channels, VoiceIsolator.maxFrames)
-            for i in 0..<count { block.samples[i] = data[i * channels] }
+            var isSilent = true
+            for i in 0..<count { block.samples[i] = data[i * channels]; if block.samples[i] != 0 { isSilent = false } }
+            if !isSilent { stats.hasHeardMic.store(true, ordering: .relaxed) }
             stats.micCalls.add(1, ordering: .relaxed)
             PathStats.raise(stats.rawPeak, block.samples, count)
             guard isolator.process(block.samples, count: count) == noErr else {
@@ -120,10 +126,10 @@ final class TalkPath {
             }
             PathStats.raise(stats.cleanPeak, block.samples, count)
             gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
-            raises?.isUp.store(gate.isOpen, ordering: .relaxed)
+            raises?.isUp.store(gate.isSpeaking, ordering: .relaxed)
             if gate.isOpen, micGain.value > 0 { movie.noteSpeech() }
             if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }
-            let gain = yieldsTo?.isUp.load(ordering: .relaxed) == true ? 0 : micGain.value
+            let gain = micGain.value
             var peak: Float = 0
             for i in 0..<count {
                 block.samples[i] = tanh(block.samples[i] * gain)
@@ -135,13 +141,18 @@ final class TalkPath {
         try check(AudioDeviceStart(mic, micProc), "Starting the microphone")
     }
 
-    private func startOutput(_ ring: VoiceRing) throws {
+    private func startOutput(_ ring: VoiceRing, _ yieldsTo: SpeechFlag?) throws {
         let block = SampleBlock(), stats = stats
+        var ownVoice = OwnVoiceMute(sampleRate: outputRate)
         try check(AudioDeviceCreateIOProcIDWithBlock(&outputProc, output, nil) { _, _, _, out, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(out)
             guard let first = buffers.first, first.mNumberChannels > 0 else { return }
             let count = min(Int(first.mDataByteSize) / 4 / Int(first.mNumberChannels), VoiceIsolator.maxFrames)
             ring.read(into: block.samples, count: count)
+            if let yieldsTo {
+                let isWearerSpeaking = yieldsTo.isUp.load(ordering: .relaxed)
+                for i in 0..<count { block.samples[i] *= ownVoice.next(isWearerSpeaking: isWearerSpeaking) }
+            }
             stats.outputCalls.add(1, ordering: .relaxed)
             PathStats.raise(stats.playedPeak, block.samples, count)
             for buffer in buffers {

@@ -136,11 +136,13 @@ struct MicPicker: View {
             Text("MacBook only (best movie quality)").tag(DuoModel.macMic)
             if model.canUseBothMics { Text(model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics").tag(DuoModel.bothMics) }
             ForEach(model.headsets.filter { model.headsetsWithMic.contains($0.address) }, id: \.uid) {
-                Text("\(shortName($0.name)) + MacBook").tag($0.address)
+                Text("\(shortName($0.name)) + MacBook\(model.highStereoHeadsets.contains($0.address) ? " (best for talking)" : "")").tag($0.address)
             }
         }
         if let headset = bluetoothHeadsetInUse {
-            Text("\(shortName(headset.name)) switches to phone-call quality while its mic is on, and some headphones stop playing the movie.").font(.callout).foregroundStyle(.secondary)
+            Text(model.highStereoHeadsets.contains(headset.address)
+                ? "The movie stays in 48 kHz stereo. The MacBook mic picks up the other person. While this is on, squeezing the stem mutes the mic instead of pausing."
+                : "\(shortName(headset.name)) switches to phone-call quality while its mic is on, and some headphones stop playing the movie.").font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

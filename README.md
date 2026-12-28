@@ -46,7 +46,8 @@ Needs macOS 15 or later, on Apple Silicon or Intel.
 | Choice | Movie quality | Good to know |
 |---|---|---|
 | **MacBook only** (default) | Full | You hear your own voice slightly late |
-| **One headset + MacBook** | Drops on that headset if it is Bluetooth | The headset hears its wearer, the MacBook hears the other person |
+| **AirPods + MacBook** (AirPods Pro 2 or later, AirPods 4, AirPods Max 2) | Stays in 48 kHz stereo | The AirPods hear their wearer, the MacBook hears the other person, and the AirPods wearer's own voice is removed. Doesn't work while a Bluetooth mouse or keyboard is connected |
+| **Another headset + MacBook** | Drops on that headset if it is Bluetooth | Works the same way, but some Bluetooth headsets go silent |
 | **Both headphone mics** | Drops on the Bluetooth headset, if there is one | Needs two mics, at most one of them Bluetooth |
 
 <details>
