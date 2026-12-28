@@ -59,7 +59,7 @@ final class DuoModel {
     static let bothMics = "both"
     /// `macMic`, `bothMics`, or the Bluetooth address of the headset whose mic is used.
     var micChoice = Saved.store.string(forKey: "mic") ?? DuoModel.macMic {
-        didSet { Saved.store.set(micChoice, forKey: "mic"); restartTalk() }
+        didSet { Saved.store.set(micChoice, forKey: "mic"); repairs = 0; restartTalk() }
     }
     /// Each mic's slider, 0...1, by `macMic` or headset address. Missing means the default.
     private var micShares = Saved.store.dictionary(forKey: "micShares") as? [String: Float] ?? [:] {
@@ -68,8 +68,14 @@ final class DuoModel {
     private(set) var mutedMics: Set<String> = [] { didSet { updateMicGains() } }
     /// Both extra volumes start off each time, so nobody gets a loud surprise.
     var hasExtraVoices = false { didSet { updateMicGains() } }
-    var wantsExtraVolume = false { didSet { restartExtraVolume() } }
-    private(set) var isExtraVolumeWorking = false
+    var wantsExtraVolume = false { didSet { movieLevels.boost = wantsExtraVolume ? Self.boost : 1; hasMovieSoundFailed = false; updateMovieSound() } }
+    /// How much of the movie is left while someone speaks; 1 leaves it alone.
+    var movieDuck = Saved.float("movieDuck", default: DuoModel.duckChoices[1].level) {
+        didSet { Saved.store.set(movieDuck, forKey: "movieDuck"); movieLevels.duck = movieDuck; hasMovieSoundFailed = false; updateMovieSound() }
+    }
+    static let duckChoices: [(name: String, level: Float)] = [("A little quieter", 0.6), ("Quieter", 0.35), ("Almost silent", 0.12), ("Same volume", 1)]
+    private static let boost: Float = 2
+    private(set) var isMovieSoundWorking = false
     var softensLoudVoices = Saved.store.object(forKey: "softensLoudVoices") as? Bool ?? true {
         didSet {
             Saved.store.set(softensLoudVoices, forKey: "softensLoudVoices")
@@ -94,7 +100,7 @@ final class DuoModel {
     static let timerMinutes = [30, 60, 90, 120]
     static let sensitivityRange: ClosedRange<Float> = 20...65
     static let holdRange: ClosedRange<Float> = 0.3...2
-    private static let defaultMicShare: Float = 0.5
+    private static let defaultMicShare: Float = 0.4
     private static let defaultSensitivity: Float = 52
 
     private static let log = Logger(subsystem: "uz.rasulov.movieduo", category: "voice")
@@ -121,7 +127,17 @@ final class DuoModel {
     private var previousOutputUID: String?
     private var paths: [TalkPath] = []
     private var micGains: [String: MicGain] = [:]
-    private var extraVolume: ExtraVolume?
+    private let speaking = SpeechFlag()
+    private let movieLevels = MovieLevels()
+    private var movieSound: MovieSound?
+    /// Stops the once-a-second retries until something changes.
+    private var hasMovieSoundFailed = false
+    /// The devices behind the joined output. A headset can come back under a new number when its mic opens.
+    private var joinedIDs: Set<AudioObjectID> = []
+    private var micOpenedAt = Date.distantPast
+    private var repairs = 0
+    private static let micSettleTime: TimeInterval = 15
+    private static let maxRepairs = 2
     private var pendingSync: Task<Void, Never>?
     private var reconnects: [String: Task<Void, Never>] = [:]
     /// Name of the headset that dropped out and is being called back.
@@ -152,6 +168,7 @@ final class DuoModel {
         settings.softensLoudVoices.store(softensLoudVoices, ordering: .relaxed)
         settings.thresholdDB = -sensitivity
         settings.holdSeconds = holdSeconds
+        movieLevels.duck = movieDuck
         #if DEMO
         showDemo()
         #else
@@ -183,7 +200,7 @@ final class DuoModel {
     }
 
     private func syncDevices() {
-        let all = Devices.all()
+        let all = Devices.all(), micBefore = activeMic
         let dropped = headsets.filter { old in old.isBluetooth && joined.contains(old.uid) && !all.contains { $0.uid == old.uid } }
         connected = all.filter(\.isHeadset).sorted { $0.uid < $1.uid }
         let before = headsets
@@ -191,16 +208,53 @@ final class DuoModel {
         // Chosen only when the set changes: rates also move when a mic opens, and that must not restart the sound.
         if before != headsets { automaticClock = MainClock.automatic(headsets) { Devices.sampleRate($0.id) }?.address }
         dropped.filter(isIncluded).forEach(reconnect)
+        if isTalking, let failed = dropped.first(where: { $0.address == micBefore }), isMicFresh { giveUpMic(of: failed) }
         nextBatteryCheck = .distantPast
         let addresses = Set(headsets.map(\.address))
         headsetsWithMic = Set(all.filter(\.hasInput).map(\.address)).intersection(addresses)
         readVolumes()
         let wanted = wantsBoth && headsets.count >= 2 ? inClockOrder.map(\.uid) : []
-        guard wanted != joined else { return }
+        if wanted == joined {
+            if !joined.isEmpty, Set(headsets.map(\.id)) != joinedIDs { repairJoin() }
+            return
+        }
         leave()
         if !wanted.isEmpty { join() }
         restartTalk()
-        restartExtraVolume()
+        updateMovieSound()
+    }
+
+    private var isMicFresh: Bool { Date.now.timeIntervalSince(micOpenedAt) < Self.micSettleTime }
+
+    /// Points the joined output at a headset that came back as a new device, without closing its mic:
+    /// closing it would make the headset change once more.
+    private func repairJoin() {
+        Self.log.info("a headset came back as a new device, joining again")
+        if isMicFresh { repairs += 1 }
+        if repairs > Self.maxRepairs, let headset = headsets.first(where: { $0.address == activeMic }) { giveUpMic(of: headset) }
+        stopMovieSound()
+        // Paths into the old output end with it; paths between headsets keep running.
+        paths.filter { $0.route.output == duo }.forEach { $0.stop() }
+        paths.removeAll { $0.route.output == duo }
+        Devices.destroyDuo()
+        do {
+            let id = try Devices.createDuo(inClockOrder)
+            duo = id
+            joinedIDs = Set(headsets.map(\.id))
+            if otherOutput == nil { try Devices.setDefaultOutput(id) }
+        } catch {
+            leave()
+            return message = error.localizedDescription
+        }
+        restartTalk()
+        updateMovieSound()
+    }
+
+    /// Goes back to the MacBook mic when a headset can't play the movie with its own mic on.
+    private func giveUpMic(of headset: AudioDevice) {
+        Self.log.info("giving up on a headset mic")
+        micChoice = Self.macMic
+        message = "\(shortName(headset.name)) stopped playing when its mic turned on, so Movie Duo went back to the MacBook mic."
     }
 
     private func join() {
@@ -211,6 +265,7 @@ final class DuoModel {
             duo = id
             try Devices.setDefaultOutput(id)
             joined = inClockOrder.map(\.uid)
+            joinedIDs = Set(headsets.map(\.id))
             isPlayingToBoth = true
             message = nil
         } catch {
@@ -221,7 +276,7 @@ final class DuoModel {
 
     private func leave() {
         stopTalk()
-        stopExtraVolume()
+        stopMovieSound()
         if let duo {
             let wasDefault = Devices.defaultOutput == duo
             Devices.destroyDuo()
@@ -229,6 +284,7 @@ final class DuoModel {
         }
         duo = nil
         joined = []
+        joinedIDs = []
         isPlayingToBoth = false
         otherOutput = nil
     }
@@ -386,35 +442,32 @@ final class DuoModel {
 
     func enableVolumeKeys() { VolumeKeys.askForPermission() }
 
-    // MARK: Extra volume
+    // MARK: Movie volume
 
-    private func stopExtraVolume() {
-        extraVolume?.stop()
-        extraVolume = nil
-        isExtraVolumeWorking = false
+    /// Taking the movie's sound adds a small delay, so it only happens while something needs it.
+    var needsMovieSound: Bool { isPlayingToBoth && otherOutput == nil && (wantsExtraVolume || (isTalking && movieDuck < 1)) }
+
+    private func stopMovieSound() {
+        movieSound?.stop()
+        movieSound = nil
+        isMovieSoundWorking = false
     }
 
-    private func restartExtraVolume() {
-        stopExtraVolume()
-        guard wantsExtraVolume, let duo, let clock = inClockOrder.first else { return }
-        do { extraVolume = try ExtraVolume(output: duo, clock: clock) } catch { giveUpExtraVolume(error) }
-    }
-
-    private func updateExtraVolume() {
-        guard let extraVolume else {
-            if wantsExtraVolume, isPlayingToBoth, otherOutput == nil { restartExtraVolume() }
-            return
+    private func updateMovieSound() {
+        #if !DEMO
+        if movieSound != nil, !needsMovieSound || movieSound?.ratesChanged == true { stopMovieSound() }
+        guard needsMovieSound, !hasMovieSoundFailed, let duo, let clock = inClockOrder.first else { return }
+        do {
+            let sound = try movieSound ?? MovieSound(output: duo, clock: clock, levels: movieLevels)
+            movieSound = sound
+            try sound.update()
+            if sound.isWorking != isMovieSoundWorking { isMovieSoundWorking = sound.isWorking }
+        } catch {
+            stopMovieSound()
+            hasMovieSoundFailed = true
+            message = error.localizedDescription
         }
-        if extraVolume.ratesChanged { return restartExtraVolume() }
-        // Boost only what goes to the headphones, never sound that was sent elsewhere.
-        if otherOutput != nil { return stopExtraVolume() }
-        do { try extraVolume.update() } catch { return giveUpExtraVolume(error) }
-        if extraVolume.isWorking != isExtraVolumeWorking { isExtraVolumeWorking = extraVolume.isWorking }
-    }
-
-    private func giveUpExtraVolume(_ error: any Error) {
-        wantsExtraVolume = false
-        message = error.localizedDescription
+        #endif
     }
 
     // MARK: Talking
@@ -436,7 +489,7 @@ final class DuoModel {
 
     private func updateMicGains() {
         for (mic, gain) in micGains {
-            gain.value = mutedMics.contains(mic) ? 0 : MicVolume.gain(share: micShare(mic)) * (hasExtraVoices ? ExtraVolume.boost : 1)
+            gain.value = mutedMics.contains(mic) ? 0 : MicVolume.gain(share: micShare(mic)) * (hasExtraVoices ? Self.boost : 1)
         }
     }
 
@@ -467,20 +520,29 @@ final class DuoModel {
         settings.voiceLevel = 0
     }
 
+    /// Starts the voice paths that are needed and keeps the ones that already run, because closing
+    /// and reopening a Bluetooth mic makes its headset drop the movie for a moment.
     private func restartTalk() {
-        stopTalk()
-        guard wantsTalk, let duo, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        guard wantsTalk, let duo, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return stopTalk() }
         do {
-            try startPaths(duo)
+            let routes = try routes(to: duo)
+            let kept = paths.filter { routes.contains($0.route) && !$0.ratesChanged }
+            paths.filter { path in !kept.contains { $0 === path } }.forEach { $0.stop() }
+            paths = kept
+            speaking.isUp.store(false, ordering: .relaxed)
+            for route in routes where !kept.contains(where: { $0.route == route }) {
+                if route.key != Self.macMic { micOpenedAt = .now }
+                paths.append(try TalkPath(route, settings: settings, gain: micGain(route.key), flag: speaking, movie: movieLevels))
+            }
             isTalking = true
-            message = nil
         } catch {
             stopTalk()
             message = error.localizedDescription
         }
+        updateMovieSound()
     }
 
-    private func startPaths(_ duo: AudioObjectID) throws {
+    private func routes(to duo: AudioObjectID) throws -> [TalkRoute] {
         let inputs = Devices.all().filter(\.hasInput)
         func mic(of headset: AudioDevice) throws -> AudioObjectID {
             guard let mic = inputs.first(where: { $0.address == headset.address }) else {
@@ -488,22 +550,20 @@ final class DuoModel {
             }
             return mic.id
         }
-        func add(_ mic: AudioObjectID, _ key: String, to output: AudioObjectID, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
-            paths.append(try TalkPath(mic: mic, output: output, settings: settings, gain: micGain(key), raises: raises, yieldsTo: yieldsTo))
-        }
         if activeMic == Self.bothMics {
-            for speaker in headsets {
-                for listener in headsets where listener != speaker { try add(mic(of: speaker), speaker.address, to: listener.id) }
+            return try headsets.flatMap { speaker in
+                try headsets.filter { $0 != speaker }.map { TalkRoute(mic: try mic(of: speaker), key: speaker.address, output: $0.id) }
             }
-            return
         }
         guard let macMic = inputs.first(where: \.isMacMic) else { throw AudioError(action: "Finding the MacBook mic", status: -1) }
-        guard let speaker = headsets.first(where: { $0.address == activeMic }) else { return try add(macMic.id, Self.macMic, to: duo) }
+        guard let speaker = headsets.first(where: { $0.address == activeMic }) else {
+            return [TalkRoute(mic: macMic.id, key: Self.macMic, output: duo)]
+        }
         // The headset's mic goes to the other person and the MacBook mic covers the reply. The MacBook
         // also hears the first voice, so it stays quiet while that person talks.
-        let speaking = SpeechFlag()
-        for listener in headsets where listener != speaker { try add(mic(of: speaker), speaker.address, to: listener.id, raises: speaking) }
-        try add(macMic.id, Self.macMic, to: speaker.id, yieldsTo: speaking)
+        let own = try mic(of: speaker)
+        return headsets.filter { $0 != speaker }.map { TalkRoute(mic: own, key: speaker.address, output: $0.id, raisesFlag: true) }
+            + [TalkRoute(mic: macMic.id, key: Self.macMic, output: speaker.id, yieldsToFlag: true)]
     }
 
     private func tick() {
@@ -512,7 +572,7 @@ final class DuoModel {
         runTimer()
         updateAwake()
         refreshDetails()
-        updateExtraVolume()
+        updateMovieSound()
         let known = PairedHeadsets.disconnected().filter { !excluded.contains($0.id) }
         if known != paired { paired = known }
         let trusted = keys.start()
@@ -537,7 +597,7 @@ extension DuoModel {
         connected = [sony, pods]; headsets = connected; volumes = ["a": 0.72, "b": 0.58]
         batteries = ["a": 100, "b": 64]; rates = ["a": 48000, "b": 48000]
         isPlayingToBoth = true; paired = []; message = nil
-        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isExtraVolumeWorking = true; settings.voiceLevel = 0.8 }
+        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isMovieSoundWorking = true; settings.voiceLevel = 0.8 }
         if CommandLine.arguments.contains("three") {
             connected.append(AudioDevice(id: 0, uid: "c", name: "Beats Studio Pro", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true))
             headsets = connected; volumes["c"] = 0.65; rates["c"] = 44100; paired = [PairedHeadset(id: "d", name: "AirPods")]

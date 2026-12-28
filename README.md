@@ -18,7 +18,7 @@
 
 - **Plays to two or more pairs of headphones.** Bluetooth, USB or plugged into the headphone jack, in any mix. Turn each one on or off with a click.
 - **Gives you one volume for all.** macOS turns off volume control when you play to several outputs. Movie Duo brings it back and keeps the balance. Drag across a headset to change only that one.
-- **Lets you talk with noise cancellation on.** Whisper Mode picks up your voices, removes the background noise and plays them into the headphones.
+- **Lets you talk with noise cancellation on.** Whisper Mode picks up your voices, removes the background noise and plays them into the headphones. The movie gets quieter while someone speaks.
 - **Tames loud voices and quiet movies.** Each mic has its own volume, shouting is softened automatically, and Extra volume makes the movie or the voices up to twice as loud.
 - **Reconnects headphones that drop out.** It keeps trying for 5, 10 or 30 seconds, or not at all.
 - **Shows what matters.** Battery level, sample rate and which headset is the main clock, which you can change with a click.
@@ -64,7 +64,7 @@ In our tests, macOS delivered sound from only one Bluetooth microphone at a time
 - **Bluetooth:** list your paired headphones and connect them
 - **Microphone:** Whisper Mode
 - **Accessibility** (optional): the keyboard volume keys
-- **System audio recording** (optional): Extra volume for the movie
+- **System audio recording** (optional): Extra volume, and lowering the movie while you talk
 
 macOS asks again after each update, because the app is not signed with an Apple Developer ID. Sound is processed on your Mac. Nothing is recorded or sent anywhere. Once a day the app asks GitHub whether there is a new version; you can turn that off in Settings.
 

@@ -58,6 +58,13 @@ expect(peak(loud[0...]) <= Limiter.ceiling + 1e-5, "limiter never passes its cei
 var quiet = tone(0.3); let untouched = quiet; var idle = Limiter(sampleRate: 48000)
 quiet.withUnsafeMutableBufferPointer { idle.process($0.baseAddress!, frames: $0.count / 2, channels: 2) }
 expect(quiet == untouched, "limiter leaves quiet sound alone")
+var movie = MovieGain(sampleRate: 48000)
+for _ in 0..<14400 { _ = movie.next(target: 0.35) }
+expect(abs(movie.value - 0.35) < 0.01, "movie is lowered within 0.3 seconds (\(movie.value))")
+for _ in 0..<4800 { _ = movie.next(target: 1) }
+expect(movie.value < 0.7, "movie comes back gently")
+for _ in 0..<96000 { _ = movie.next(target: 1) }
+expect(abs(movie.value - 1) < 0.01, "movie comes back fully")
 expect(MicVolume.gain(share: 0) == 0 && MicVolume.gain(share: 0.5) == 3 && MicVolume.gain(share: 1) == 12, "mic slider covers silence to 12x")
 expect(abs(MicVolume.share(gain: MicVolume.gain(share: 0.7)) - 0.7) < 1e-5, "mic slider converts both ways")
 do {

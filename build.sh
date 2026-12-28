@@ -39,11 +39,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MovieDuo</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.2</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.entertainment</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Movie Duo lists your paired headphones and connects them for you.</string>
-<key>NSAudioCaptureUsageDescription</key><string>Movie Duo makes the movie louder than the normal maximum. Nothing is recorded.</string>
+<key>NSAudioCaptureUsageDescription</key><string>Movie Duo makes the movie quieter while you talk, or louder than the normal maximum. Nothing is recorded.</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Movie Duo plays your voices into both headphones so you can talk during the movie. Nothing is recorded.</string>
 </dict></plist>

@@ -133,14 +133,14 @@ struct MicPicker: View {
 
     var body: some View {
         Picker("Microphone", selection: Binding(get: { model.activeMic }, set: { model.micChoice = $0 })) {
-            Text("MacBook only").tag(DuoModel.macMic)
+            Text("MacBook only (best movie quality)").tag(DuoModel.macMic)
             if model.canUseBothMics { Text(model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics").tag(DuoModel.bothMics) }
             ForEach(model.headsets.filter { model.headsetsWithMic.contains($0.address) }, id: \.uid) {
                 Text("\(shortName($0.name)) + MacBook").tag($0.address)
             }
         }
         if let headset = bluetoothHeadsetInUse {
-            Text("Movie quality drops on \(shortName(headset.name)) while its mic is on.").font(.callout).foregroundStyle(.secondary)
+            Text("\(shortName(headset.name)) switches to phone-call quality while its mic is on, and some headphones stop playing the movie.").font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -168,7 +168,7 @@ private struct PermissionSettings: View {
                     model.enableVolumeKeys()
                     return false // macOS often skips its own prompt, so open the page as well
                 }
-                row("System audio", "Needed for Extra volume. macOS asks when you turn it on.", pane: "ScreenCapture", isAllowed: model.isExtraVolumeWorking)
+                row("System audio", "Needed to change the movie’s volume. macOS asks the first time.", pane: "ScreenCapture", isAllowed: model.isMovieSoundWorking)
             }
         }
     }

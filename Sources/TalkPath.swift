@@ -58,10 +58,21 @@ final class PathStats: Sendable {
     }
 }
 
+/// Which mic plays into which output. Two equal routes sound the same, so a running one can be kept.
+struct TalkRoute: Equatable {
+    let mic: AudioObjectID
+    /// `DuoModel.macMic` or the headset's address.
+    let key: String
+    let output: AudioObjectID
+    var raisesFlag = false
+    var yieldsToFlag = false
+}
+
 /// One microphone, cleaned to speech only, played into one output.
 final class TalkPath {
-    private let mic: AudioObjectID
-    private let output: AudioObjectID
+    let route: TalkRoute
+    private var mic: AudioObjectID { route.mic }
+    private var output: AudioObjectID { route.output }
     private let micRate: Double
     private let outputRate: Double
     private let stats = PathStats()
@@ -73,16 +84,16 @@ final class TalkPath {
     /// Bluetooth headsets change rate when their mic opens; the owner then rebuilds the path.
     var ratesChanged: Bool { Devices.sampleRate(mic) != micRate || Devices.sampleRate(output) != outputRate }
 
-    /// `raises` is set while this path carries speech; the path is silent while `yieldsTo` is set.
-    init(mic: AudioObjectID, output: AudioObjectID, settings: TalkSettings, gain: MicGain, raises: SpeechFlag? = nil, yieldsTo: SpeechFlag? = nil) throws {
-        self.mic = mic
-        self.output = output
-        micRate = Devices.sampleRate(mic)
-        outputRate = Devices.sampleRate(output)
+    /// `flag` is up while the path that raises it carries speech; the path that yields to it is silent then.
+    init(_ route: TalkRoute, settings: TalkSettings, gain: MicGain, flag: SpeechFlag, movie: MovieLevels) throws {
+        self.route = route
+        let raises = route.raisesFlag ? flag : nil, yieldsTo = route.yieldsToFlag ? flag : nil
+        micRate = Devices.sampleRate(route.mic)
+        outputRate = Devices.sampleRate(route.output)
         guard micRate > 0, outputRate > 0 else { throw AudioError(action: "Reading the sample rate", status: -1) }
         let ring = VoiceRing(inputRate: micRate, outputRate: outputRate)
         do {
-            try startMic(ring, settings, gain, raises, yieldsTo)
+            try startMic(ring, settings, gain, movie, raises, yieldsTo)
             try startOutput(ring)
         } catch {
             stop()
@@ -90,7 +101,8 @@ final class TalkPath {
         }
     }
 
-    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ raises: SpeechFlag?, _ yieldsTo: SpeechFlag?) throws {
+    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ movie: MovieLevels,
+                          _ raises: SpeechFlag?, _ yieldsTo: SpeechFlag?) throws {
         let isolator = try VoiceIsolator(sampleRate: micRate)
         var gate = SpeechGate(sampleRate: micRate), softener = Softener(sampleRate: micRate)
         let block = SampleBlock(), stats = stats
@@ -109,6 +121,7 @@ final class TalkPath {
             PathStats.raise(stats.cleanPeak, block.samples, count)
             gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
             raises?.isUp.store(gate.isOpen, ordering: .relaxed)
+            if gate.isOpen, micGain.value > 0 { movie.noteSpeech() }
             if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }
             let gain = yieldsTo?.isUp.load(ordering: .relaxed) == true ? 0 : micGain.value
             var peak: Float = 0

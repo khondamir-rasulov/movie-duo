@@ -61,8 +61,8 @@ struct DuoPanel: View {
                 }
                 if model.isPlayingToBoth {
                     ExtraVolumeButton(isOn: $model.wantsExtraVolume, help: "Makes the movie up to twice as loud")
-                    if model.wantsExtraVolume, !model.isExtraVolumeWorking {
-                        Text("Starts when sound plays. If it doesn’t, allow Movie Duo under Settings › Permissions.")
+                    if model.needsMovieSound, !model.isMovieSoundWorking {
+                        Text("The movie’s volume changes once sound plays. If it doesn’t, allow Movie Duo under Settings › Permissions.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -159,7 +159,9 @@ private struct WhisperCard: View {
             if model.wantsTalk {
                 ForEach(model.activeMics, id: \.self) { mic in tile(for: mic) }
                 ExtraVolumeButton(isOn: $model.hasExtraVoices, help: "Makes voices up to twice as loud")
-                MicPicker(model: model)
+                Picker("Movie while talking", selection: $model.movieDuck) {
+                    ForEach(DuoModel.duckChoices, id: \.level) { Text($0.name).tag($0.level) }
+                }
             }
         }
         .disabled(!model.isPlayingToBoth)

@@ -2,12 +2,34 @@ import CoreAudio
 import Foundation
 import Synchronization
 
-/// Plays the Mac's sound louder than the headphones' own maximum: it takes the sound from every
-/// other app, amplifies it and passes it on. Until sound really arrives here, which needs the
-/// user's permission, the normal sound is left alone.
-final class ExtraVolume {
-    static let boost: Float = 2
-    private static let rampSeconds: Float = 0.5
+/// What the movie should sound like right now, shared with the audio threads.
+final class MovieLevels: Sendable {
+    private let boostBits = Atomic<UInt32>(Float(1).bitPattern), duckBits = Atomic<UInt32>(Float(1).bitPattern)
+    private let lastSpeech = Atomic<UInt64>(0)
+    private static let speechLasts: UInt64 = 100_000_000 // ns; covers the gap between two mic callbacks
+
+    /// 1 is normal.
+    var boost: Float {
+        get { Float(bitPattern: boostBits.load(ordering: .relaxed)) }
+        set { boostBits.store(newValue.bitPattern, ordering: .relaxed) }
+    }
+    /// How much of the movie is left while someone speaks, 0...1.
+    var duck: Float {
+        get { Float(bitPattern: duckBits.load(ordering: .relaxed)) }
+        set { duckBits.store(newValue.bitPattern, ordering: .relaxed) }
+    }
+    /// A time instead of an on/off flag, so a mic that stops mid-word can't leave the movie quiet.
+    func noteSpeech() { lastSpeech.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ordering: .relaxed) }
+    var target: Float {
+        let last = lastSpeech.load(ordering: .relaxed), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        return boost * (now < last + Self.speechLasts ? duck : 1)
+    }
+}
+
+/// Changes how loud the movie plays without touching the voices: it takes the sound from every
+/// other app, makes it louder or quieter and passes it on. Until sound really arrives here, which
+/// needs the user's permission, the normal sound is left alone.
+final class MovieSound {
     private static let waitSeconds = 0.015
     private static let aggregateUID = "uz.rasulov.movieduo.boost"
 
@@ -29,11 +51,11 @@ final class ExtraVolume {
     var ratesChanged: Bool { Devices.sampleRate(source) != sourceRate || Devices.sampleRate(output) != outputRate }
 
     /// `clock` is one of the headphones behind `output`, so both sides run at the same speed.
-    init(output: AudioObjectID, clock: AudioDevice) throws {
+    init(output: AudioObjectID, clock: AudioDevice, levels: MovieLevels) throws {
         self.output = output
         // Leaving this app out keeps the voices from being taken in again and echoing.
         description = CATapDescription(stereoGlobalTapButExcludeProcesses: [try Self.ownProcess()])
-        description.name = "Movie Duo extra volume"
+        description.name = "Movie Duo movie sound"
         description.isPrivate = true
         description.muteBehavior = .unmuted
         do {
@@ -44,7 +66,7 @@ final class ExtraVolume {
             guard sourceRate > 0, outputRate > 0 else { throw AudioError(action: "Reading the sample rate", status: -1) }
             let ring = VoiceRing(inputRate: sourceRate, outputRate: outputRate, channels: 2, waitSeconds: Self.waitSeconds)
             try startSource(ring)
-            try startOutput(ring)
+            try startOutput(ring, levels)
         } catch {
             stop()
             throw error
@@ -57,7 +79,7 @@ final class ExtraVolume {
         // Muted only while this app reads the sound, so it comes back by itself if the app ever stops.
         description.muteBehavior = .mutedWhenTapped
         var property = Devices.address(kAudioTapPropertyDescription), value = Unmanaged.passUnretained(description)
-        try check(AudioObjectSetPropertyData(tap, &property, 0, nil, UInt32(MemoryLayout.size(ofValue: value)), &value), "Turning on extra volume")
+        try check(AudioObjectSetPropertyData(tap, &property, 0, nil, UInt32(MemoryLayout.size(ofValue: value)), &value), "Changing the movie volume")
         shared.isOpen.store(true, ordering: .relaxed)
     }
 
@@ -75,18 +97,18 @@ final class ExtraVolume {
         var property = Devices.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var pid = getpid(), process = AudioObjectID(kAudioObjectUnknown), size = UInt32(MemoryLayout<AudioObjectID>.size)
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process)
-        guard status == noErr, process != kAudioObjectUnknown else { throw AudioError(action: "Setting up extra volume", status: status) }
+        guard status == noErr, process != kAudioObjectUnknown else { throw AudioError(action: "Setting up the movie volume", status: status) }
         return process
     }
 
     private func createSource(_ clock: AudioDevice) throws {
         let parts: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Movie Duo extra volume", kAudioAggregateDeviceUIDKey: Self.aggregateUID,
+            kAudioAggregateDeviceNameKey: "Movie Duo movie sound", kAudioAggregateDeviceUIDKey: Self.aggregateUID,
             kAudioAggregateDeviceIsPrivateKey: 1, kAudioAggregateDeviceMainSubDeviceKey: clock.uid,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: clock.uid]],
             kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: 1]]
         ]
-        try check(AudioHardwareCreateAggregateDevice(parts as CFDictionary, &source), "Preparing extra volume")
+        try check(AudioHardwareCreateAggregateDevice(parts as CFDictionary, &source), "Preparing the movie volume")
     }
 
     private func startSource(_ ring: VoiceRing) throws {
@@ -105,24 +127,24 @@ final class ExtraVolume {
             }
             if peak > 0 { shared.hasHeard.store(true, ordering: .relaxed) }
             ring.write(block.samples, count: frames)
-        }, "Preparing extra volume")
-        try check(AudioDeviceStart(source, sourceProc), "Starting extra volume")
+        }, "Preparing the movie volume")
+        try check(AudioDeviceStart(source, sourceProc), "Starting the movie volume")
     }
 
-    private func startOutput(_ ring: VoiceRing) throws {
+    private func startOutput(_ ring: VoiceRing, _ levels: MovieLevels) throws {
         let block = StereoBlock(), shared = shared
-        let step = (Self.boost - 1) / (Self.rampSeconds * Float(outputRate))
-        var limiter = Limiter(sampleRate: outputRate), gain: Float = 1
+        var limiter = Limiter(sampleRate: outputRate), gain = MovieGain(sampleRate: outputRate)
         try check(AudioDeviceCreateIOProcIDWithBlock(&outputProc, output, nil) { _, _, _, out, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(out)
             guard let first = buffers.first, first.mNumberChannels > 0 else { return }
             let frames = min(Int(first.mDataByteSize) / 4 / Int(first.mNumberChannels), StereoBlock.maxFrames)
             ring.read(into: block.samples, count: frames)
             guard shared.isOpen.load(ordering: .relaxed) else { return }
+            let target = levels.target
             for frame in 0..<frames {
-                gain = min(gain + step, Self.boost)
-                block.samples[frame * 2] *= gain
-                block.samples[frame * 2 + 1] *= gain
+                let now = gain.next(target: target)
+                block.samples[frame * 2] *= now
+                block.samples[frame * 2 + 1] *= now
             }
             limiter.process(block.samples, frames: frames, channels: 2)
             for buffer in buffers {

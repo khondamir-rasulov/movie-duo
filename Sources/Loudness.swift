@@ -33,6 +33,26 @@ struct Softener {
     }
 }
 
+/// Moves the movie's loudness smoothly: down quickly when someone speaks, back up slowly.
+struct MovieGain {
+    private static let downSeconds: Float = 0.06
+    private static let upSeconds: Float = 0.4
+
+    private(set) var value: Float = 1
+    private let down: Float
+    private let up: Float
+
+    init(sampleRate: Double) {
+        down = 1 - exp(-1 / (Self.downSeconds * Float(sampleRate)))
+        up = 1 - exp(-1 / (Self.upSeconds * Float(sampleRate)))
+    }
+
+    mutating func next(target: Float) -> Float {
+        value += (target - value) * (target < value ? down : up)
+        return value
+    }
+}
+
 /// Keeps amplified sound from distorting: it dips the moment a peak would pass the ceiling, then recovers.
 struct Limiter {
     static let ceiling: Float = 0.95
