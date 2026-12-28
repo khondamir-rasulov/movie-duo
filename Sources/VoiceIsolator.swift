@@ -36,6 +36,9 @@ final class VoiceIsolator {
         }
         var frames = UInt32(Self.maxFrames)
         try check(AudioUnitSetProperty(unit!, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &frames, 4), "Setting block size")
+        // The high-quality model leaves less noise under a voice, for 36 ms more delay.
+        try check(AudioUnitSetParameter(unit!, kAUSoundIsolationParam_SoundToIsolate, kAudioUnitScope_Global, 0,
+                                        Float(kAUSoundIsolationSoundType_HighQualityVoice), 0), "Choosing the voice model")
         var callback = AURenderCallbackStruct(inputProc: { context, _, _, _, frames, data in
             let me = Unmanaged<VoiceIsolator>.fromOpaque(context).takeUnretainedValue()
             guard let data, let target = data.pointee.mBuffers.mData else { return -1 }

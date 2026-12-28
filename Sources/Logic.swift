@@ -29,6 +29,12 @@ struct SpeechGate {
     private static let speakingSeconds: Float = 0.2
     private var holdLeft: Float = 0
     private var speakingLeft: Float = 0
+    /// Smoothed level now, and the loudest it has been lately.
+    private var level: Float = 0
+    private var wearerDB: Float = -120
+    /// People nearby are at least this much quieter in a headset's mic than its wearer.
+    private static let nearbyDropDB: Float = 20
+    private static let forgetDBPerSecond: Float = 1, levelSeconds: Float = 0.1
     private var gain: Float = 0
 
     init(sampleRate: Double) { self.sampleRate = Float(sampleRate) }
@@ -38,12 +44,15 @@ struct SpeechGate {
     var isSpeaking: Bool { speakingLeft > 0 }
 
     mutating func process(_ samples: UnsafeMutablePointer<Float>, count: Int, thresholdDB: Float,
-                          holdSeconds: Float = defaultHoldSeconds) {
+                          holdSeconds: Float = defaultHoldSeconds, onlyWearer: Bool = false) {
         guard count > 0 else { return }
         var sum: Float = 0
         for i in 0..<count { sum += samples[i] * samples[i] }
         let levelDB = 10 * log10(sum / Float(count) + 1e-12)
-        let isLoud = levelDB > thresholdDB, elapsed = Float(count) / sampleRate
+        let elapsed = Float(count) / sampleRate
+        level += (sum / Float(count) - level) * min(1, elapsed / Self.levelSeconds)
+        wearerDB = max(wearerDB - Self.forgetDBPerSecond * elapsed, 10 * log10(level + 1e-12))
+        let isLoud = levelDB > (onlyWearer ? max(thresholdDB, wearerDB - Self.nearbyDropDB) : thresholdDB)
         holdLeft = isLoud ? holdSeconds : max(0, holdLeft - elapsed)
         speakingLeft = isLoud ? Self.speakingSeconds : max(0, speakingLeft - elapsed)
         let target: Float = isOpen ? 1 : 0
@@ -137,8 +146,9 @@ final class VoiceRing: @unchecked Sendable {
 
 enum MicLimits {
     /// The Mac keeps only one Bluetooth mic open over the phone-call link; a second one goes silent.
-    /// Mics read over an assistant channel don't count.
-    static func canOpenAll(ordinaryBluetooth count: Int) -> Bool { count < 2 }
+    /// While one is open, macOS tells every headset that a call is active, and headsets then refuse
+    /// to open their assistant mic (error 7, busy).
+    static func canOpenAll(phoneLink: Int, assistant: Int) -> Bool { phoneLink == 0 || (phoneLink == 1 && assistant == 0) }
 }
 
 /// Battery levels from macOS's Bluetooth report, by lowercase address ("00-11-22-33-44-55").

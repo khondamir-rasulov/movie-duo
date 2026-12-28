@@ -154,7 +154,8 @@ struct MicPicker: View {
                 return "\(name): the movie stays in 48 kHz stereo. Squeezing the stem mutes the mic instead of pausing."
             }
             if model.assistantHeadsets.contains(headset.address) {
-                return "\(name): the movie keeps its quality. Movie Duo sets the headphones’ voice assistant to Alexa to reach the mic. Nothing is sent to Amazon."
+                let other = model.canUseBothMics || model.headsets.count < 2 ? "" : " The MacBook mic covers the other person, because macOS treats a second Bluetooth mic as a phone call."
+                return "\(name): the movie keeps its quality. Movie Duo sets the headphones’ voice assistant to Alexa to reach the mic. Nothing is sent to Amazon.\(other)"
             }
             return "\(name): switches to phone-call quality while its mic is on, and may stop playing the movie."
         }

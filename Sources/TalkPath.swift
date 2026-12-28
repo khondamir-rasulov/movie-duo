@@ -117,7 +117,7 @@ final class TalkPath {
 
     private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ gain: MicGain, _ movie: MovieLevels, _ raises: SpeechFlag?) throws {
         let voice = VoiceCleaner(isolator: try VoiceIsolator(sampleRate: micRate), sampleRate: micRate, ring: ring, settings: settings,
-                                 micGain: gain, movie: movie, raises: raises, stats: stats)
+                                 micGain: gain, movie: movie, raises: raises, stats: stats, onlyWearer: route.key != DuoModel.macMic)
         if let assistant {
             assistant.listeners[ObjectIdentifier(self)] = { samples in
                 samples.withUnsafeBufferPointer { if let data = $0.baseAddress { voice.take(data, count: $0.count, channels: 1) } }
@@ -171,12 +171,12 @@ final class TalkPath {
 /// Only one thread uses it.
 private final class VoiceCleaner {
     private let isolator: VoiceIsolator, ring: VoiceRing, settings: TalkSettings, micGain: MicGain
-    private let movie: MovieLevels, raises: SpeechFlag?, stats: PathStats
+    private let movie: MovieLevels, raises: SpeechFlag?, stats: PathStats, onlyWearer: Bool
     private var gate: SpeechGate, softener: Softener
     private let block = SampleBlock()
 
     init(isolator: VoiceIsolator, sampleRate: Double, ring: VoiceRing, settings: TalkSettings, micGain: MicGain,
-         movie: MovieLevels, raises: SpeechFlag?, stats: PathStats) {
+         movie: MovieLevels, raises: SpeechFlag?, stats: PathStats, onlyWearer: Bool) {
         self.isolator = isolator
         self.ring = ring
         self.settings = settings
@@ -184,6 +184,7 @@ private final class VoiceCleaner {
         self.movie = movie
         self.raises = raises
         self.stats = stats
+        self.onlyWearer = onlyWearer
         gate = SpeechGate(sampleRate: sampleRate)
         softener = Softener(sampleRate: sampleRate)
     }
@@ -201,7 +202,7 @@ private final class VoiceCleaner {
             return
         }
         PathStats.raise(stats.cleanPeak, block.samples, count)
-        gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
+        gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds, onlyWearer: onlyWearer)
         raises?.isUp.store(gate.isSpeaking, ordering: .relaxed)
         if gate.isOpen, micGain.value > 0 { movie.noteSpeech() }
         if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }

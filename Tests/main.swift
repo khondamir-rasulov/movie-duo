@@ -149,7 +149,15 @@ expect(sony.add(hex("10 00 0a 08 15 4a 06 52 04 08 01 10 01 10 00 06 08 15 4a 02
     == [.reply(.init(command: 21, error: 0, needsSetup: true)), .reply(.init(command: 21, error: 0))], "a headset says whether it needs setting up")
 expect(AccessoryLink.speechState(.speaking) == hex("10 00 06 08 0e 72 02 08 03") && AccessoryLink.request(.overrideAssistant) == hex("10 00 05 08 16 b2 01 00"),
        "speech state and setup are encoded right")
-expect(!MicLimits.canOpenAll(ordinaryBluetooth: 2) && MicLimits.canOpenAll(ordinaryBluetooth: 1), "the Mac opens one ordinary Bluetooth mic")
+expect(!MicLimits.canOpenAll(phoneLink: 2, assistant: 0) && MicLimits.canOpenAll(phoneLink: 1, assistant: 0), "the Mac opens one ordinary Bluetooth mic")
+expect(!MicLimits.canOpenAll(phoneLink: 1, assistant: 1) && MicLimits.canOpenAll(phoneLink: 0, assistant: 2), "an open phone-link mic blocks assistant mics")
+func gated(_ onlyWearer: Bool) -> (wearer: Float, nearby: Float, whisper: Float) {
+    var gate = SpeechGate(sampleRate: 48000), sound = tone(0.1) + tone(0, seconds: 1.5) + tone(0.006) + tone(0, seconds: 8) + tone(0.02)
+    sound.withUnsafeMutableBufferPointer { b in for i in stride(from: 0, to: b.count - 480, by: 480) { gate.process(b.baseAddress! + i, count: 480, thresholdDB: -52, onlyWearer: onlyWearer) } }
+    return (peak(sound[24000..<40000]), peak(sound[130000..<160000]), peak(sound[(sound.count - 24000)...]))
+}
+expect(gated(true).wearer > 0.09 && gated(true).nearby == 0 && gated(false).nearby > 0.005, "a headset mic leaves out quieter voices nearby")
+expect(gated(true).whisper > 0.018, "the wearer's own quiet voice still gets through")
 let opusTone = opusFrames(of: (0..<16000).map { 0.5 * Float(sin(2 * .pi * 300 * Double($0) / 16000)) })
 let opusSound = opusTone.isEmpty ? [] : OpusVoice(frameBytes: 80)?.decode(opusTone) ?? []
 expect(opusSound.count > 15000 && abs(peak(opusSound[4000..<12000]) - 0.5) < 0.05, "Opus voice decodes at the right level (\(opusSound.count) samples)")

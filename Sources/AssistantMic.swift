@@ -1,5 +1,6 @@
 import Foundation
 import IOBluetooth
+import os
 
 /// Listens to a headset's mic over its voice-assistant channel. The phone-call link stays closed,
 /// so the movie keeps its normal quality. Nothing is sent to an assistant. Use it on the main thread.
@@ -24,6 +25,10 @@ final class AssistantMic: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var dialog: UInt64?
     private var timer: Timer?
     private var failures = 0
+    /// The headset's last reason for refusing its mic.
+    private var refusal: UInt64?
+    private static let busy: UInt64 = 7
+    private static let log = Logger(subsystem: "uz.rasulov.movieduo", category: "voice")
     private var lastActivity = Date.now
     private var isStopped = false
 
@@ -105,7 +110,7 @@ final class AssistantMic: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     private func tryAgain(_ reason: String) {
         failures += 1
-        guard failures < Self.maxFailures else { return fail(reason) }
+        guard failures < Self.maxFailures else { return fail(refusal == Self.busy ? "won’t open its mic during a call" : reason) }
         endTurn()
         askForMic()
     }
@@ -163,9 +168,12 @@ final class AssistantMic: NSObject, IOBluetoothRFCOMMChannelDelegate {
             askForMic()
         case .provideSpeech where reply.error == 0:
             dialog = reply.dialog
+            refusal = nil
             useCodec(reply.codec ?? .pcm)
         case .provideSpeech: // the heartbeat asks again
             dialog = nil
+            refusal = reply.error
+            Self.log.info("the headset refused its mic, error \(reply.error, privacy: .public)")
         default: break
         }
     }

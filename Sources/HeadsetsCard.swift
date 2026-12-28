@@ -48,7 +48,7 @@ struct HeadsetsCard: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 // With two connected, more are a choice, so they stay in a menu until one is connecting.
-                ForEach(needsMore ? model.paired : model.paired.filter { model.connecting.contains($0.id) }) { ConnectTile(model: model, headset: $0) }
+                ForEach(needsMore ? model.paired : model.paired.filter { $0.isElsewhere || model.connecting.contains($0.id) }) { ConnectTile(model: model, headset: $0) }
                 if needsMore { pairNew } else if !model.paired.isEmpty { connectAnother }
             }
         }
@@ -67,13 +67,16 @@ private struct HeadsetTile: View {
     var body: some View {
         VolumeTile(name: name, icon: symbol(headset.name), tint: tint, isOn: isOn, level: level, details: details,
                    toggle: { model.setIncluded(headset.address.lowercased(), !isOn) }, setLevel: { model.setVolume(headset, $0) }) {
-            if isOn, model.headsets.count > 1 { clockButton }
+            if model.usedElsewhere.contains(headset.address) {
+                Button("Move to Mac") { model.bringHere(headset) }.disabled(model.connecting.contains(headset.address.lowercased()))
+            } else if isOn, model.headsets.count > 1 { clockButton }
         }
     }
 
     private var details: Text {
         var parts: [Text] = []
         if !isOn { parts.append(Text("Off")) }
+        if model.usedElsewhere.contains(headset.address) { return Text("Used elsewhere") }
         if let level = model.batteries[headset.address.lowercased()] { parts.append(Text("\(Image(systemName: batterySymbol(level))) \(level)%")) }
         if isOn, let rate = model.rates[headset.uid], rate > 0 {
             parts.append(Text("\((rate / 1000).formatted(.number.precision(.fractionLength(0...1)))) kHz"))
@@ -107,12 +110,16 @@ private struct ConnectTile: View {
     var body: some View {
         HStack(spacing: 12) {
             IconDisc(symbol: symbol(headset.name), tint: .secondary)
-            Text(shortName(headset.name)).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(shortName(headset.name)).foregroundStyle(.secondary).lineLimit(1)
+                if headset.isElsewhere { Text("Used elsewhere").font(.callout).foregroundStyle(.tertiary) }
+            }
             Spacer()
             if model.connecting.contains(headset.id) {
                 ProgressView().controlSize(.small).accessibilityLabel("Connecting \(headset.name)")
             } else {
-                Button("Connect") { model.connect(headset) }.accessibilityLabel("Connect \(headset.name)")
+                Button(headset.isElsewhere ? "Move to Mac" : "Connect") { model.connect(headset) }
+                    .accessibilityLabel(headset.isElsewhere ? "Move \(headset.name) to this Mac" : "Connect \(headset.name)")
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 4)
