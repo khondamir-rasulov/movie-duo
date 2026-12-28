@@ -6,7 +6,7 @@ import Synchronization
 final class MovieLevels: Sendable {
     private let boostBits = Atomic<UInt32>(Float(1).bitPattern), duckBits = Atomic<UInt32>(Float(1).bitPattern)
     private let lastSpeech = Atomic<UInt64>(0)
-    private static let speechLasts: UInt64 = 100_000_000 // ns; covers the gap between two mic callbacks
+    private static let speechLasts: UInt64 = 300_000_000 // ns; covers the gap between two lumps of an assistant mic
 
     /// 1 is normal.
     var boost: Float {

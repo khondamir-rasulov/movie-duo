@@ -60,6 +60,8 @@ struct SpeechGate {
 struct OwnVoiceMute {
     /// How long the MacBook's sound waits, so a Bluetooth mic can report its wearer first.
     static let waitSeconds = 0.12
+    /// The same for a mic read over the assistant channel, whose sound arrives later.
+    static let assistantWaitSeconds = 0.4
     private static let closeSeconds: Float = 0.01, openSeconds: Float = 0.08
     private let closeStep: Float, openStep: Float
     private var gain: Float = 1
@@ -78,7 +80,6 @@ struct OwnVoiceMute {
 /// Lock-free single-writer, single-reader audio queue. The reader resamples and
 /// absorbs clock drift between the microphone and the headphones.
 final class VoiceRing: @unchecked Sendable {
-    private static let slackSeconds = 0.09
     private let capacity = 1 << 16
     private let storage: UnsafeMutablePointer<Float>
     private let written = Atomic<Int>(0)
@@ -90,13 +91,13 @@ final class VoiceRing: @unchecked Sendable {
     private let channels: Int
 
     /// Counts are in frames; with two channels the samples alternate left and right.
-    init(inputRate: Double, outputRate: Double, channels: Int = 1, waitSeconds: Double = 0.03) {
+    init(inputRate: Double, outputRate: Double, channels: Int = 1, waitSeconds: Double = 0.03, slackSeconds: Double = 0.09) {
         self.channels = channels
         storage = .allocate(capacity: capacity * channels)
         storage.initialize(repeating: 0, count: capacity * channels)
         ratio = inputRate / outputRate
         targetFill = Int(inputRate * waitSeconds)
-        maxFill = Int(inputRate * (waitSeconds + Self.slackSeconds))
+        maxFill = Int(inputRate * (waitSeconds + slackSeconds))
     }
 
     deinit { storage.deallocate() }
@@ -132,6 +133,12 @@ final class VoiceRing: @unchecked Sendable {
             position += ratio
         }
     }
+}
+
+enum MicLimits {
+    /// The Mac keeps only one Bluetooth mic open over the phone-call link; a second one goes silent.
+    /// Mics read over an assistant channel don't count.
+    static func canOpenAll(ordinaryBluetooth count: Int) -> Bool { count < 2 }
 }
 
 /// Battery levels from macOS's Bluetooth report, by lowercase address ("00-11-22-33-44-55").

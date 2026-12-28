@@ -109,9 +109,14 @@ final class DuoModel {
     /// Connected headsets that have a mic, by address.
     private(set) var headsetsWithMic: Set<String> = []
 
-    /// The Mac can keep only one Bluetooth mic open; a second one goes silent.
     var canUseBothMics: Bool {
-        headsets.count > 1 && headsets.allSatisfy { headsetsWithMic.contains($0.address) } && headsets.filter(\.isBluetooth).count < 2
+        headsets.count > 1 && headsets.allSatisfy { headsetsWithMic.contains($0.address) }
+            && MicLimits.canOpenAll(ordinaryBluetooth: headsets.filter { $0.isBluetooth && !assistantHeadsets.contains($0.address) }.count)
+    }
+
+    /// True when the movie keeps its full quality while this headset's own mic is on.
+    func keepsQuality(_ headset: AudioDevice) -> Bool {
+        !headset.isBluetooth || highStereoHeadsets.contains(headset.address) || assistantHeadsets.contains(headset.address)
     }
 
     /// The saved choice, or the MacBook mic while that choice isn't possible.
@@ -140,7 +145,11 @@ final class DuoModel {
     private static let maxRepairs = 2
     /// Addresses of the headsets that can play in full quality with their own mic on.
     private(set) var highStereoHeadsets: Set<String> = []
-    /// The headset that is in that mode now.
+    /// Addresses of the headsets whose mic can be read over their voice-assistant channel.
+    private(set) var assistantHeadsets: Set<String> = []
+    /// The mics open that way now, by address.
+    private var assistants: [String: AssistantMic] = [:]
+    /// The headset that is in high stereo now.
     private var highStereo: AudioDevice?
     /// True while a headset changes mode. The joined output is gone for that moment.
     private var isSwitching = false
@@ -220,8 +229,9 @@ final class DuoModel {
         if isTalking, let failed = dropped.first(where: { $0.address == micBefore }), isMicFresh { giveUpMic(of: failed) }
         nextBatteryCheck = .distantPast
         let addresses = Set(headsets.map(\.address))
-        headsetsWithMic = Set(all.filter(\.hasInput).map(\.address)).intersection(addresses)
         highStereoHeadsets = Set(headsets.filter { $0.isBluetooth && HighStereo.isSupported($0.id) }.map(\.address))
+        assistantHeadsets = Set(headsets.filter { $0.isBluetooth && AssistantMic.isSupported(address: $0.address) }.map(\.address)).subtracting(highStereoHeadsets)
+        headsetsWithMic = Set(all.filter(\.hasInput).map(\.address)).union(assistantHeadsets).intersection(addresses)
         readVolumes()
         let wanted = wantsBoth && headsets.count >= 2 ? inClockOrder.map(\.uid) : []
         if wanted == joined {
@@ -369,7 +379,7 @@ final class DuoModel {
         otherOutput = nil
     }
 
-    func quit() { stopReconnecting(); leave() }
+    func quit() { stopReconnecting(); leave(); AssistantMic.finishClosing() }
 
     private var automaticClock: String?
     private var inClockOrder: [AudioDevice] {
@@ -596,8 +606,35 @@ final class DuoModel {
     private func stopTalk() {
         paths.forEach { $0.stop() }
         paths = []
+        closeUnusedAssistants()
         isTalking = false
         settings.voiceLevel = 0
+    }
+
+    private func closeUnusedAssistants() {
+        let used = Set(paths.filter(\.route.usesAssistant).map(\.route.key))
+        for (address, mic) in assistants where !used.contains(address) { mic.stop() }
+        assistants = assistants.filter { used.contains($0.key) }
+    }
+
+    /// One connection per headset, shared by every path that plays its voice.
+    private func assistant(for headset: String) throws -> AssistantMic {
+        if let open = assistants[headset] { return open }
+        guard let mic = AssistantMic(address: headset) else { throw AudioError(action: "Finding the headset’s mic", status: -1) }
+        mic.onState = { [weak self] state in
+            Self.log.info("assistant mic: \(String(describing: state), privacy: .public)")
+            // Leaves the mic's own callback first, because giving up closes it.
+            guard case .failed(let reason) = state else { return }
+            Task { @MainActor in self?.assistantFailed(headset, reason) }
+        }
+        assistants = assistants.merging([headset: mic]) { $1 }
+        mic.start()
+        return mic
+    }
+
+    private func assistantFailed(_ address: String, _ reason: String) {
+        guard assistants[address] != nil, let headset = headsets.first(where: { $0.address == address }) else { return }
+        giveUpMic(of: headset, because: reason)
     }
 
     /// Starts the voice paths that are needed and keeps the ones that already run, because closing
@@ -612,10 +649,12 @@ final class DuoModel {
             let kept = paths.filter { routes.contains($0.route) && !$0.ratesChanged }
             paths.filter { path in !kept.contains { $0 === path } }.forEach { $0.stop() }
             paths = kept
+            closeUnusedAssistants()
             speaking.isUp.store(false, ordering: .relaxed)
             for route in routes where !kept.contains(where: { $0.route == route }) {
                 if route.key != Self.macMic { micOpenedAt = .now }
-                paths.append(try TalkPath(route, settings: settings, gain: micGain(route.key), flag: speaking, movie: movieLevels))
+                let assistant = route.usesAssistant ? try assistant(for: route.key) : nil
+                paths.append(try TalkPath(route, assistant: assistant, settings: settings, gain: micGain(route.key), flag: speaking, movie: movieLevels))
             }
             isTalking = true
         } catch {
@@ -627,7 +666,9 @@ final class DuoModel {
 
     private func routes(to duo: AudioObjectID) throws -> [TalkRoute] {
         let inputs = Devices.all().filter(\.hasInput)
+        func usesAssistant(_ headset: AudioDevice) -> Bool { assistantHeadsets.contains(headset.address) }
         func mic(of headset: AudioDevice) throws -> AudioObjectID {
+            if usesAssistant(headset) { return AudioObjectID(kAudioObjectUnknown) }
             guard let mic = inputs.first(where: { $0.address == headset.address }) else {
                 throw AudioError(action: "Finding the mic on \(headset.name)", status: -1)
             }
@@ -635,7 +676,7 @@ final class DuoModel {
         }
         if activeMic == Self.bothMics {
             return try headsets.flatMap { speaker in
-                try headsets.filter { $0 != speaker }.map { TalkRoute(mic: try mic(of: speaker), key: speaker.address, output: $0.id) }
+                try headsets.filter { $0 != speaker }.map { TalkRoute(mic: try mic(of: speaker), key: speaker.address, output: $0.id, usesAssistant: usesAssistant(speaker)) }
             }
         }
         guard let macMic = inputs.first(where: \.isMacMic) else { throw AudioError(action: "Finding the MacBook mic", status: -1) }
@@ -645,8 +686,10 @@ final class DuoModel {
         // The headset's mic goes to the other person and the MacBook mic covers the reply. The MacBook
         // also hears the first voice, so it stays quiet while that person talks.
         let own = try mic(of: speaker)
-        return headsets.filter { $0 != speaker }.map { TalkRoute(mic: own, key: speaker.address, output: $0.id, raisesFlag: true) }
-            + [TalkRoute(mic: macMic.id, key: Self.macMic, output: speaker.id, yieldsToFlag: true)]
+        return headsets.filter { $0 != speaker }.map {
+            TalkRoute(mic: own, key: speaker.address, output: $0.id, raisesFlag: true, usesAssistant: usesAssistant(speaker))
+        } + [TalkRoute(mic: macMic.id, key: Self.macMic, output: speaker.id, yieldsToFlag: true,
+                       waitSeconds: usesAssistant(speaker) ? OwnVoiceMute.assistantWaitSeconds : OwnVoiceMute.waitSeconds)]
     }
 
     private func tick() {
@@ -682,7 +725,7 @@ extension DuoModel {
         connected = [sony, pods]; headsets = connected; volumes = ["a": 0.72, "b": 0.58]
         batteries = ["a": 100, "b": 64]; rates = ["a": 48000, "b": 48000]
         isPlayingToBoth = true; paired = []; message = nil
-        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; highStereoHeadsets = ["b"]; wantsTalk = true; micChoice = "b"; hasExtraVoices = true; isMovieSoundWorking = true; settings.voiceLevel = 0.8 }
+        if CommandLine.arguments.contains("whisper") { headsetsWithMic = ["a", "b"]; highStereoHeadsets = ["b"]; assistantHeadsets = ["a"]; wantsTalk = true; micChoice = Self.bothMics; hasExtraVoices = true; isMovieSoundWorking = true; settings.voiceLevel = 0.8 }
         if CommandLine.arguments.contains("three") {
             connected.append(AudioDevice(id: 0, uid: "c", name: "Beats Studio Pro", transport: kAudioDeviceTransportTypeBluetooth, hasInput: true, hasOutput: true))
             headsets = connected; volumes["c"] = 0.65; rates["c"] = 44100; paired = [PairedHeadset(id: "d", name: "AirPods")]

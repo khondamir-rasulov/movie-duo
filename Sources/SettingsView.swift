@@ -133,23 +133,29 @@ struct MicPicker: View {
 
     var body: some View {
         Picker("Microphone", selection: Binding(get: { model.activeMic }, set: { model.micChoice = $0 })) {
-            Text("MacBook only (best movie quality)").tag(DuoModel.macMic)
-            if model.canUseBothMics { Text(model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics").tag(DuoModel.bothMics) }
+            Text("MacBook only").tag(DuoModel.macMic)
+            if model.canUseBothMics {
+                Text((model.headsets.count > 2 ? "All headphone mics" : "Both headphone mics") + (model.headsets.allSatisfy(model.keepsQuality) ? " (best for talking)" : "")).tag(DuoModel.bothMics)
+            }
             ForEach(model.headsets.filter { model.headsetsWithMic.contains($0.address) }, id: \.uid) {
-                Text("\(shortName($0.name)) + MacBook\(model.highStereoHeadsets.contains($0.address) ? " (best for talking)" : "")").tag($0.address)
+                Text("\(shortName($0.name)) + MacBook").tag($0.address)
             }
         }
-        if let headset = bluetoothHeadsetInUse {
-            Text(model.highStereoHeadsets.contains(headset.address)
-                ? "The movie stays in 48 kHz stereo. The MacBook mic picks up the other person. While this is on, squeezing the stem mutes the mic instead of pausing."
-                : "\(shortName(headset.name)) switches to phone-call quality while its mic is on, and some headphones stop playing the movie.").font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        if !notes.isEmpty { Text(notes.joined(separator: "\n")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
     }
 
-    /// Only Bluetooth trades sound quality for the mic; wired headphones don't.
-    private var bluetoothHeadsetInUse: AudioDevice? {
-        model.headsets.first { $0.isBluetooth && (model.activeMic == DuoModel.bothMics || model.activeMic == $0.address) }
+    /// What changes on each Bluetooth headset whose own mic is on.
+    private var notes: [String] {
+        model.headsets.filter { $0.isBluetooth && (model.activeMic == DuoModel.bothMics || model.activeMic == $0.address) }.map { headset in
+            let name = shortName(headset.name)
+            if model.highStereoHeadsets.contains(headset.address) {
+                return "\(name): the movie stays in 48 kHz stereo. Squeezing the stem mutes the mic instead of pausing."
+            }
+            if model.assistantHeadsets.contains(headset.address) {
+                return "\(name): the movie keeps its quality. Movie Duo sets the headphones’ voice assistant to Alexa to reach the mic. Nothing is sent to Amazon."
+            }
+            return "\(name): switches to phone-call quality while its mic is on, and may stop playing the movie."
+        }
     }
 }
 

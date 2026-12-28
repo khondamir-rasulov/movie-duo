@@ -2,111 +2,199 @@ import Foundation
 import IOBluetooth
 
 /// Listens to a headset's mic over its voice-assistant channel. The phone-call link stays closed,
-/// so the movie keeps its normal quality. Use it on the main thread.
+/// so the movie keeps its normal quality. Nothing is sent to an assistant. Use it on the main thread.
 final class AssistantMic: NSObject, IOBluetoothRFCOMMChannelDelegate {
-    enum State: Equatable { case connecting, ready, listening, failed(String) }
+    enum State: Equatable { case connecting, listening, failed(String) }
+
+    static let sampleRate = OpusVoice.sampleRate
+    /// The voice arrives in lumps of 160 ms, up to 280 ms apart, so playback has to wait longer than for an ordinary mic.
+    static let waitSeconds = 0.3, slackSeconds = 0.2
 
     private(set) var state = State.connecting { didSet { if state != oldValue { onState?(state) } } }
     var onState: ((State) -> Void)?
-    /// 16 kHz mono samples.
-    var onVoice: (([Float]) -> Void)?
-    /// Every message, for finding out what a headset does.
-    var onEvent: ((AccessoryLink.Event) -> Void)?
+    /// 16 kHz mono samples, for each voice path that uses this mic.
+    var listeners: [ObjectIdentifier: ([Float]) -> Void] = [:]
 
+    private let device: IOBluetoothDevice
     private var channel: IOBluetoothRFCOMMChannel?
     private var reader = AccessoryLink.Reader()
-    private var decoder = MSBCDecoder()
-    private var dialog: UInt64 = 0
+    private var decode: ((Data) -> [Float])?
+    private var nextDialog = AccessoryLink.firstDialog
+    /// The conversation the headset has open.
+    private var dialog: UInt64?
     private var timer: Timer?
-    private var refusals = 0
-    private static let heartbeat: TimeInterval = 2
-    private static let maxRefusals = 3
+    private var failures = 0
+    private var lastActivity = Date.now
+    private var isStopped = false
 
-    static func isSupported(_ device: IOBluetoothDevice) -> Bool { channelID(of: device) != nil }
+    private static let heartbeat: TimeInterval = 2, silenceLimit: TimeInterval = 3
+    private static let maxFailures = 3
+    private static let closingTime: TimeInterval = 0.5
+    /// A headset needs a moment between closing the channel and opening it again.
+    private static var isFreeAt = Date.distantPast
+
+    static func isSupported(address: String) -> Bool { IOBluetoothDevice(addressString: address).flatMap(channelID) != nil }
 
     private static func channelID(of device: IOBluetoothDevice) -> BluetoothRFCOMMChannelID? {
-        let bytes = stride(from: 0, to: AccessoryLink.serviceUUID.count, by: 2).compactMap { at -> UInt8? in
-            let start = AccessoryLink.serviceUUID.index(AccessoryLink.serviceUUID.startIndex, offsetBy: at)
-            return UInt8(AccessoryLink.serviceUUID[start..<AccessoryLink.serviceUUID.index(start, offsetBy: 2)], radix: 16)
-        }
+        let digits = Array(AccessoryLink.serviceUUID)
+        let bytes = stride(from: 0, to: digits.count, by: 2).compactMap { UInt8(String(digits[$0...($0 + 1)]), radix: 16) }
         var id: BluetoothRFCOMMChannelID = 0
         guard let record = device.getServiceRecord(for: IOBluetoothSDPUUID(bytes: bytes, length: bytes.count)),
               record.getRFCOMMChannelID(&id) == kIOReturnSuccess else { return nil }
         return id
     }
 
-    func start(_ device: IOBluetoothDevice) {
-        guard let id = Self.channelID(of: device) else { return state = .failed("no assistant channel") }
-        let status = device.openRFCOMMChannelAsync(&channel, withChannelID: id, delegate: self)
-        if status != kIOReturnSuccess { state = .failed("opening the channel: \(status)") }
+    init?(address: String) {
+        guard let device = IOBluetoothDevice(addressString: address) else { return nil }
+        self.device = device
     }
 
+    func start() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, Self.isFreeAt.timeIntervalSinceNow)) { [weak self] in self?.open() }
+    }
+
+    private func open() {
+        guard !isStopped else { return }
+        guard let id = Self.channelID(of: device) else { return fail("has no assistant channel") }
+        let status = device.openRFCOMMChannelAsync(&channel, withChannelID: id, delegate: self)
+        if status != kIOReturnSuccess { fail("didn’t open its mic (\(status))") }
+    }
+
+    /// Ends the conversation before closing the channel. A headset left in the middle of one keeps the movie muted.
     func stop() {
+        guard !isStopped else { return }
+        isStopped = true
         timer?.invalidate()
-        timer = nil
-        if state == .listening { send(AccessoryLink.stopSpeech(dialog: dialog)) }
-        channel?.setDelegate(nil)
-        channel?.close()
-        channel = nil
+        listeners = [:]
+        onState = nil
+        guard let channel else { return }
+        endTurn()
+        send(AccessoryLink.speechState(.idle))
+        Self.isFreeAt = .now + Self.closingTime * 2
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.closingTime) {
+            channel.setDelegate(nil)
+            channel.close()
+            self.channel = nil
+        }
+    }
+
+    /// Lets the goodbye reach the headsets before the app quits.
+    static func finishClosing() { if isFreeAt > .now { RunLoop.main.run(until: isFreeAt) } }
+
+    private func fail(_ reason: String) {
+        timer?.invalidate()
+        state = .failed(reason)
     }
 
     private func send(_ data: Data) {
-        guard let channel else { return }
         var bytes = [UInt8](data)
-        let status = channel.writeAsync(&bytes, length: UInt16(bytes.count), refcon: nil)
-        if status != kIOReturnSuccess { state = .failed("sending: \(status)") }
+        guard let channel, channel.writeAsync(&bytes, length: UInt16(bytes.count), refcon: nil) != kIOReturnSuccess, !isStopped else { return }
+        fail("lost its mic connection")
     }
 
     private func askForMic() {
-        dialog += 1
-        send(AccessoryLink.provideSpeech(dialog: dialog))
+        lastActivity = .now
+        send(AccessoryLink.provideSpeech(dialog: nextDialog))
+        nextDialog += 1
+    }
+
+    private func endTurn() {
+        if let dialog { send(AccessoryLink.stopSpeech(dialog: dialog)) }
+        dialog = nil
+    }
+
+    private func tryAgain(_ reason: String) {
+        failures += 1
+        guard failures < Self.maxFailures else { return fail(reason) }
+        endTurn()
+        askForMic()
+    }
+
+    private func useCodec(_ codec: AccessoryLink.Codec) {
+        switch codec {
+        case .opus32k: decode = OpusVoice(frameBytes: 80)?.decode
+        case .opus16k: decode = OpusVoice(frameBytes: 40)?.decode
+        case .msbc:
+            var decoder = MSBCDecoder()
+            decode = { decoder.decode($0) }
+        case .pcm: decode = nil
+        }
+        if decode == nil { fail("sends its voice in a format Movie Duo can’t read") }
     }
 
     private func handle(_ event: AccessoryLink.Event) {
-        onEvent?(event)
         switch event {
         case .version: break
         case .voice(let data):
-            state = .listening
-            refusals = 0
-            onVoice?(decoder.decode(data))
-        case .request(let command, let body):
-            send(AccessoryLink.reply(command))
-            switch AccessoryLink.Command(rawValue: command) {
-            case .startSpeech: dialog = AccessoryLink.dialog(inStartSpeech: body) ?? dialog // someone pressed the assistant button
-            case .stopSpeech, .endpointSpeech: state = .ready; askForMic() // headsets end a turn by themselves
-            case .resetConnection: state = .failed("the headset closed the channel")
-            default: break
+            lastActivity = .now
+            failures = 0
+            if state != .listening {
+                state = .listening
+                send(AccessoryLink.speechState(.speaking)) // headsets play the movie while the assistant speaks
             }
-        case .reply(let command, let error, _):
-            guard command == AccessoryLink.Command.provideSpeech.rawValue, error != 0 else { return }
-            refusals += 1
-            if refusals >= Self.maxRefusals { state = .failed("the headset refused its mic (\(error))") }
+            guard let samples = decode?(data) else { return }
+            listeners.values.forEach { $0(samples) }
+        case .request(let command, let body): answer(command, body)
+        case .reply(let reply): read(reply)
+        }
+    }
+
+    private func answer(_ command: UInt64, _ body: Data) {
+        send(AccessoryLink.reply(command))
+        switch AccessoryLink.Command(rawValue: command) {
+        case .startSpeech: // someone pressed the assistant button
+            dialog = AccessoryLink.dialog(inStartSpeech: body) ?? dialog
+            AccessoryLink.codec(in: body).map(useCodec)
+        case .stopSpeech, .endpointSpeech: // headsets may end a turn by themselves
+            dialog = nil
+            askForMic()
+        case .resetConnection: fail("closed its mic connection")
+        default: break
+        }
+    }
+
+    private func read(_ reply: AccessoryLink.Reply) {
+        switch AccessoryLink.Command(rawValue: reply.command) {
+        case .getDeviceConfiguration:
+            if reply.needsSetup {
+                send(AccessoryLink.request(.overrideAssistant))
+                send(AccessoryLink.request(.completeSetup))
+            }
+            askForMic()
+        case .provideSpeech where reply.error == 0:
+            dialog = reply.dialog
+            useCodec(reply.codec ?? .pcm)
+        case .provideSpeech: // the heartbeat asks again
+            dialog = nil
+        default: break
         }
     }
 
     // MARK: IOBluetoothRFCOMMChannelDelegate
 
     func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
-        guard error == kIOReturnSuccess else { return state = .failed("opening the channel: \(error)") }
-        state = .ready
+        guard !isStopped else { return }
+        guard error == kIOReturnSuccess else { return fail("didn’t open its mic (\(error))") }
+        lastActivity = .now
         // Without a heartbeat the headset hangs up after five seconds.
         timer = Timer.scheduledTimer(withTimeInterval: Self.heartbeat, repeats: true) { [weak self] _ in
             guard let self else { return }
             send(AccessoryLink.request(.keepAlive))
-            if state == .ready { askForMic() }
+            if Date.now.timeIntervalSince(lastActivity) > Self.silenceLimit { tryAgain("didn’t send its mic’s sound") }
         }
         send(AccessoryLink.request(.keepAlive))
-        askForMic()
+        send(AccessoryLink.request(.getDeviceConfiguration))
     }
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data pointer: UnsafeMutableRawPointer!, length: Int) {
+        guard !isStopped else { return }
         reader.add(Data(bytes: pointer, count: length)).forEach(handle)
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        timer?.invalidate()
+        channel = nil
+        guard !isStopped else { return }
         if case .failed = state { return }
-        state = .failed("the channel closed")
+        fail("closed its mic connection")
     }
 }

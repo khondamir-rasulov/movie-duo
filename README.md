@@ -47,14 +47,19 @@ Needs macOS 15 or later, on Apple Silicon or Intel.
 |---|---|---|
 | **MacBook only** (default) | Full | You hear your own voice slightly late |
 | **AirPods + MacBook** (AirPods Pro 2 or later, AirPods 4, AirPods Max 2) | Stays in 48 kHz stereo | The AirPods hear their wearer, the MacBook hears the other person, and the AirPods wearer's own voice is removed. Doesn't work while a Bluetooth mouse or keyboard is connected |
+| **Headphones with Alexa built in + MacBook** (tested with the Sony WH-1000XM5) | Stays the same | Works the same way. Movie Duo sets the headphones' voice assistant to Alexa to reach the mic. Voices arrive about a third of a second late |
 | **Another headset + MacBook** | Drops on that headset if it is Bluetooth | Works the same way, but some Bluetooth headsets go silent |
-| **Both headphone mics** | Drops on the Bluetooth headset, if there is one | Needs two mics, at most one of them Bluetooth |
+| **Both headphone mics** | Depends on each headset, as above | At most one Bluetooth headset without built-in Alexa |
 
 <details>
-<summary><b>Why can't two Bluetooth headsets both use their own mics?</b></summary>
+<summary><b>How can two Bluetooth headsets both use their own mics?</b></summary>
 <br>
 
-In our tests, macOS delivered sound from only one Bluetooth microphone at a time. The other one sent pure silence, however the two were opened. If you know a way around this, please [open an issue](https://github.com/khondamir-rasulov/movie-duo/issues).
+In our tests, macOS delivered sound from only one Bluetooth microphone at a time, and opening it dropped the movie to phone-call quality.
+
+Headphones with Alexa built in have a second way to send their mic: a data channel meant for the Alexa app. Movie Duo reads the mic there, on your Mac, so the phone-call link stays closed and the movie keeps its quality. Nothing is sent to Amazon and no account is needed. The message format comes from [xm3-ama-bridge](https://github.com/sizeak/xm3-ama-bridge) (MIT).
+
+If your headphones work this way, or don't, please [open an issue](https://github.com/khondamir-rasulov/movie-duo/issues).
 
 </details>
 

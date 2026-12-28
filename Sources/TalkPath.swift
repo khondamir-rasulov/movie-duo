@@ -61,12 +61,16 @@ final class PathStats: Sendable {
 
 /// Which mic plays into which output. Two equal routes sound the same, so a running one can be kept.
 struct TalkRoute: Equatable {
+    /// Not used when the mic is read over the headset's assistant channel.
     let mic: AudioObjectID
     /// `DuoModel.macMic` or the headset's address.
     let key: String
     let output: AudioObjectID
     var raisesFlag = false
     var yieldsToFlag = false
+    var usesAssistant = false
+    /// How long the sound waits, so a headset's own mic can report its wearer first.
+    var waitSeconds = OwnVoiceMute.waitSeconds
 }
 
 /// One microphone, cleaned to speech only, played into one output.
@@ -74,6 +78,7 @@ final class TalkPath {
     let route: TalkRoute
     private var mic: AudioObjectID { route.mic }
     private var output: AudioObjectID { route.output }
+    private let assistant: AssistantMic?
     private let micRate: Double
     private let outputRate: Double
     private let stats = PathStats()
@@ -86,17 +91,21 @@ final class TalkPath {
     var hasHeardMic: Bool { stats.hasHeardMic.load(ordering: .relaxed) }
 
     /// Bluetooth headsets change rate when their mic opens; the owner then rebuilds the path.
-    var ratesChanged: Bool { Devices.sampleRate(mic) != micRate || Devices.sampleRate(output) != outputRate }
+    var ratesChanged: Bool { (assistant == nil && Devices.sampleRate(mic) != micRate) || Devices.sampleRate(output) != outputRate }
 
     /// `flag` is up while the path that raises it carries speech; the path that yields to it is silent then.
-    init(_ route: TalkRoute, settings: TalkSettings, gain: MicGain, flag: SpeechFlag, movie: MovieLevels) throws {
+    init(_ route: TalkRoute, assistant: AssistantMic? = nil, settings: TalkSettings, gain: MicGain, flag: SpeechFlag, movie: MovieLevels) throws {
         self.route = route
         let raises = route.raisesFlag ? flag : nil, yieldsTo = route.yieldsToFlag ? flag : nil
-        micRate = Devices.sampleRate(route.mic)
+        self.assistant = assistant
+        micRate = assistant == nil ? Devices.sampleRate(route.mic) : AssistantMic.sampleRate
         outputRate = Devices.sampleRate(route.output)
         guard micRate > 0, outputRate > 0 else { throw AudioError(action: "Reading the sample rate", status: -1) }
-        let ring = yieldsTo == nil ? VoiceRing(inputRate: micRate, outputRate: outputRate)
-            : VoiceRing(inputRate: micRate, outputRate: outputRate, waitSeconds: OwnVoiceMute.waitSeconds)
+        let ring = if assistant != nil {
+            VoiceRing(inputRate: micRate, outputRate: outputRate, waitSeconds: AssistantMic.waitSeconds, slackSeconds: AssistantMic.slackSeconds)
+        } else if yieldsTo != nil {
+            VoiceRing(inputRate: micRate, outputRate: outputRate, waitSeconds: route.waitSeconds)
+        } else { VoiceRing(inputRate: micRate, outputRate: outputRate) }
         do {
             try startMic(ring, settings, gain, movie, raises)
             try startOutput(ring, yieldsTo)
@@ -106,37 +115,20 @@ final class TalkPath {
         }
     }
 
-    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ micGain: MicGain, _ movie: MovieLevels, _ raises: SpeechFlag?) throws {
-        let isolator = try VoiceIsolator(sampleRate: micRate)
-        var gate = SpeechGate(sampleRate: micRate), softener = Softener(sampleRate: micRate)
-        let block = SampleBlock(), stats = stats
+    private func startMic(_ ring: VoiceRing, _ settings: TalkSettings, _ gain: MicGain, _ movie: MovieLevels, _ raises: SpeechFlag?) throws {
+        let voice = VoiceCleaner(isolator: try VoiceIsolator(sampleRate: micRate), sampleRate: micRate, ring: ring, settings: settings,
+                                 micGain: gain, movie: movie, raises: raises, stats: stats)
+        if let assistant {
+            assistant.listeners[ObjectIdentifier(self)] = { samples in
+                samples.withUnsafeBufferPointer { if let data = $0.baseAddress { voice.take(data, count: $0.count, channels: 1) } }
+            }
+            return
+        }
         try check(AudioDeviceCreateIOProcIDWithBlock(&micProc, mic, nil) { _, input, _, _, _ in
             let buffer = input.pointee.mBuffers
             guard let data = buffer.mData?.assumingMemoryBound(to: Float.self), buffer.mNumberChannels > 0 else { return }
             let channels = Int(buffer.mNumberChannels)
-            let count = min(Int(buffer.mDataByteSize) / 4 / channels, VoiceIsolator.maxFrames)
-            var isSilent = true
-            for i in 0..<count { block.samples[i] = data[i * channels]; if block.samples[i] != 0 { isSilent = false } }
-            if !isSilent { stats.hasHeardMic.store(true, ordering: .relaxed) }
-            stats.micCalls.add(1, ordering: .relaxed)
-            PathStats.raise(stats.rawPeak, block.samples, count)
-            guard isolator.process(block.samples, count: count) == noErr else {
-                stats.errors.add(1, ordering: .relaxed)
-                return
-            }
-            PathStats.raise(stats.cleanPeak, block.samples, count)
-            gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
-            raises?.isUp.store(gate.isSpeaking, ordering: .relaxed)
-            if gate.isOpen, micGain.value > 0 { movie.noteSpeech() }
-            if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }
-            let gain = micGain.value
-            var peak: Float = 0
-            for i in 0..<count {
-                block.samples[i] = tanh(block.samples[i] * gain)
-                peak = max(peak, abs(block.samples[i]))
-            }
-            settings.voiceLevel = max(peak, settings.voiceLevel * 0.9)
-            ring.write(block.samples, count: count)
+            voice.take(data, count: Int(buffer.mDataByteSize) / 4 / channels, channels: channels)
         }, "Opening the microphone")
         try check(AudioDeviceStart(mic, micProc), "Starting the microphone")
     }
@@ -167,10 +159,60 @@ final class TalkPath {
     }
 
     func stop() {
+        assistant?.listeners[ObjectIdentifier(self)] = nil
         if let micProc { AudioDeviceStop(mic, micProc); AudioDeviceDestroyIOProcID(mic, micProc) }
         if let outputProc { AudioDeviceStop(output, outputProc); AudioDeviceDestroyIOProcID(output, outputProc) }
         micProc = nil
         outputProc = nil
+    }
+}
+
+/// Everything that happens to a voice between the mic and the queue: isolation, gate, softening and volume.
+/// Only one thread uses it.
+private final class VoiceCleaner {
+    private let isolator: VoiceIsolator, ring: VoiceRing, settings: TalkSettings, micGain: MicGain
+    private let movie: MovieLevels, raises: SpeechFlag?, stats: PathStats
+    private var gate: SpeechGate, softener: Softener
+    private let block = SampleBlock()
+
+    init(isolator: VoiceIsolator, sampleRate: Double, ring: VoiceRing, settings: TalkSettings, micGain: MicGain,
+         movie: MovieLevels, raises: SpeechFlag?, stats: PathStats) {
+        self.isolator = isolator
+        self.ring = ring
+        self.settings = settings
+        self.micGain = micGain
+        self.movie = movie
+        self.raises = raises
+        self.stats = stats
+        gate = SpeechGate(sampleRate: sampleRate)
+        softener = Softener(sampleRate: sampleRate)
+    }
+
+    /// Uses the first channel.
+    func take(_ data: UnsafePointer<Float>, count available: Int, channels: Int) {
+        let count = min(available, VoiceIsolator.maxFrames)
+        var isSilent = true
+        for i in 0..<count { block.samples[i] = data[i * channels]; if block.samples[i] != 0 { isSilent = false } }
+        if !isSilent { stats.hasHeardMic.store(true, ordering: .relaxed) }
+        stats.micCalls.add(1, ordering: .relaxed)
+        PathStats.raise(stats.rawPeak, block.samples, count)
+        guard isolator.process(block.samples, count: count) == noErr else {
+            stats.errors.add(1, ordering: .relaxed)
+            return
+        }
+        PathStats.raise(stats.cleanPeak, block.samples, count)
+        gate.process(block.samples, count: count, thresholdDB: settings.thresholdDB, holdSeconds: settings.holdSeconds)
+        raises?.isUp.store(gate.isSpeaking, ordering: .relaxed)
+        if gate.isOpen, micGain.value > 0 { movie.noteSpeech() }
+        if settings.softensLoudVoices.load(ordering: .relaxed) { softener.process(block.samples, count: count) }
+        let gain = micGain.value
+        var peak: Float = 0
+        for i in 0..<count {
+            block.samples[i] = tanh(block.samples[i] * gain)
+            peak = max(peak, abs(block.samples[i]))
+        }
+        settings.voiceLevel = max(peak, settings.voiceLevel * 0.9)
+        ring.write(block.samples, count: count)
     }
 }
 

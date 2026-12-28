@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 mkdir -p build
 if [ "${1:-}" = "test" ]; then
   say -o build/speech.wav --data-format=LEF32@48000 "Wait, why did he go back into the house? I think she already knows about the letter."
-  xcrun swiftc -O Sources/Logic.swift Sources/Loudness.swift Sources/VoiceIsolator.swift Sources/Devices.swift Sources/HighStereo.swift Sources/AccessoryLink.swift Sources/MSBCDecoder.swift Tests/main.swift -o build/tests
+  xcrun swiftc -O Sources/Logic.swift Sources/Loudness.swift Sources/VoiceIsolator.swift Sources/Devices.swift Sources/HighStereo.swift Sources/AccessoryLink.swift Sources/MSBCDecoder.swift Sources/OpusVoice.swift Sources/AssistantMic.swift Tests/main.swift -o build/tests
   exec build/tests build/speech.wav
 fi
 APP="build/Movie Duo.app"

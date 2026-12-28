@@ -8,19 +8,30 @@ enum AccessoryLink {
 
     enum Command: UInt64 {
         case provideSpeech = 10, startSpeech = 11, stopSpeech = 12, endpointSpeech = 13, notifySpeechState = 14
-        case getDeviceInformation = 20, getDeviceConfiguration = 21
+        case getDeviceInformation = 20, getDeviceConfiguration = 21, overrideAssistant = 22, completeSetup = 24
         case resetConnection = 51, keepAlive = 55, getCentralInformation = 103
     }
     enum Codec: UInt64 { case pcm = 0, opus32k = 1, opus16k = 2, msbc = 3 }
 
+    enum SpeechState: UInt64 { case idle = 0, listening = 1, processing = 2, speaking = 3 }
+
+    struct Reply: Equatable {
+        let command: UInt64, error: UInt64
+        var codec: Codec?
+        /// The headset's own number for the conversation. It ignores a stop that names any other.
+        var dialog: UInt64?
+        /// True until the headset has been told to use this assistant.
+        var needsSetup = false
+    }
+
     enum Event: Equatable {
         case version
         case request(command: UInt64, body: Data)
-        case reply(command: UInt64, error: UInt64, codec: Codec?)
+        case reply(Reply)
         case voice(Data)
     }
 
-    private static let replyField: UInt64 = 9, speechProviderField: UInt64 = 15
+    private static let replyField: UInt64 = 9, configurationField: UInt64 = 10, dialogField: UInt64 = 14, speechProviderField: UInt64 = 15
     private static let versionLength = 20
 
     // MARK: Sending
@@ -29,9 +40,15 @@ enum AccessoryLink {
         frame(number(1, command.rawValue) + bytes(command.rawValue, body))
     }
     static func reply(_ command: UInt64) -> Data { frame(number(1, command) + bytes(replyField, Data())) }
+    /// Conversations started from this side are numbered from here; headsets refuse lower numbers.
+    static let firstDialog: UInt64 = 0x8000_0001
     /// Asks the headset to open its mic.
     static func provideSpeech(dialog: UInt64) -> Data { request(.provideSpeech, bytes(1, number(1, dialog))) }
     static func stopSpeech(dialog: UInt64) -> Data { request(.stopSpeech, bytes(2, number(1, dialog))) }
+
+    static func speechState(_ state: SpeechState) -> Data {
+        request(.notifySpeechState, state == .idle ? Data() : number(1, state.rawValue))
+    }
 
     private static func frame(_ body: Data) -> Data {
         body.count < 256 ? Data([0x10, 0x00, UInt8(body.count)]) + body
@@ -77,8 +94,10 @@ enum AccessoryLink {
         private func message(_ body: Data) -> Event? {
             guard let fields = Fields(body), let command = fields.numbers[1] else { return nil }
             guard let reply = fields.data[replyField] else { return .request(command: command, body: fields.data[command] ?? Data()) }
-            let inner = Fields(reply)
-            return .reply(command: command, error: inner?.numbers[1] ?? 0, codec: codec(in: inner?.data[speechProviderField]))
+            let inner = Fields(reply), provider = inner?.data[speechProviderField], setup = inner?.data[configurationField].flatMap(Fields.init)
+            return .reply(Reply(command: command, error: inner?.numbers[1] ?? 0, codec: codec(in: provider),
+                                dialog: (provider.flatMap(Fields.init)?.data[2] ?? inner?.data[dialogField]).flatMap(Fields.init)?.numbers[1],
+                                needsSetup: setup.map { $0.numbers[1] == 1 || $0.numbers[2] == 1 } ?? false))
         }
     }
 

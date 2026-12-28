@@ -113,6 +113,22 @@ expect(abs(firstHeard - 0.12) < 0.02 && slowOut[24000...].allSatisfy { $0 > 0 },
 expect(HighStereo.isGood(profile: HighStereo.voice, rate: 48000) && !HighStereo.isGood(profile: HighStereo.voice, rate: 24000)
     && !HighStereo.isGood(profile: HighStereo.voice, rate: 16000) && HighStereo.isGood(profile: HighStereo.music, rate: 44100), "only full quality counts as good")
 
+/// Speech as a headset would send it: 16 kHz Opus in frames of exactly 80 bytes.
+func opusFrames(of samples: [Float]) -> Data {
+    var d = AudioStreamBasicDescription(mSampleRate: 16000, mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 320, mBytesPerFrame: 0, mChannelsPerFrame: 1, mBitsPerChannel: 0, mReserved: 0)
+    let plain = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!, coded = AVAudioFormat(streamDescription: &d)!
+    guard let encoder = AVAudioConverter(from: plain, to: coded) else { return Data() }
+    encoder.bitRate = 32000; encoder.bitRateStrategy = AVAudioBitRateStrategy_Constant
+    let input = AVAudioPCMBuffer(pcmFormat: plain, frameCapacity: AVAudioFrameCount(samples.count))!
+    input.frameLength = input.frameCapacity
+    input.floatChannelData![0].update(from: samples, count: samples.count)
+    let out = AVAudioCompressedBuffer(format: coded, packetCapacity: 100, maximumPacketSize: 400)
+    var isUsed = false
+    encoder.convert(to: out, error: nil) { _, need in need.pointee = isUsed ? .endOfStream : .haveData; defer { isUsed = true }; return isUsed ? nil : input }
+    let sizes = Set((0..<Int(out.packetCount)).map { out.packetDescriptions![$0].mDataByteSize })
+    if sizes != [80] { print("Opus frame sizes", sizes) }
+    return Data(bytes: out.data, count: Int(out.byteLength))
+}
 func hex(_ text: String) -> Data { Data(text.split(separator: " ").map { UInt8($0, radix: 16)! }) }
 expect(AccessoryLink.request(.keepAlive) == hex("10 00 05 08 37 ba 03 00") && AccessoryLink.reply(55) == hex("10 00 04 08 37 4a 00"), "keep-alive matches a real headset")
 expect(AccessoryLink.provideSpeech(dialog: 1) == hex("10 00 08 08 0a 52 04 0a 02 08 01"), "asking for the mic is encoded right")
@@ -124,6 +140,27 @@ expect(events.count == 4 && events.first == .version && events.last == .voice(he
 if events.count == 4, case .request(11, let body) = events[2] {
     expect(AccessoryLink.codec(in: body) == .msbc && AccessoryLink.dialog(inStartSpeech: body) == 1, "start of speech names its codec and turn")
 } else { expect(false, "start of speech is recognised") }
+// Replies recorded from a WH-1000XM5.
+var sony = AccessoryLink.Reader()
+expect(sony.add(hex("10 00 14 08 0a 4a 10 7a 0e 0a 04 08 01 10 01 12 06 08 ff ff ff ff 07"))
+    == [.reply(.init(command: 10, error: 0, codec: .opus32k, dialog: 0x7fff_ffff))], "an open mic names its codec and conversation")
+expect(sony.add(hex("10 00 08 08 0a 4a 04 08 04 7a 00")) == [.reply(.init(command: 10, error: 4, codec: nil))], "a refused mic is recognised")
+expect(sony.add(hex("10 00 0a 08 15 4a 06 52 04 08 01 10 01 10 00 06 08 15 4a 02 52 00"))
+    == [.reply(.init(command: 21, error: 0, needsSetup: true)), .reply(.init(command: 21, error: 0))], "a headset says whether it needs setting up")
+expect(AccessoryLink.speechState(.speaking) == hex("10 00 06 08 0e 72 02 08 03") && AccessoryLink.request(.overrideAssistant) == hex("10 00 05 08 16 b2 01 00"),
+       "speech state and setup are encoded right")
+expect(!MicLimits.canOpenAll(ordinaryBluetooth: 2) && MicLimits.canOpenAll(ordinaryBluetooth: 1), "the Mac opens one ordinary Bluetooth mic")
+let opusTone = opusFrames(of: (0..<16000).map { 0.5 * Float(sin(2 * .pi * 300 * Double($0) / 16000)) })
+let opusSound = opusTone.isEmpty ? [] : OpusVoice(frameBytes: 80)?.decode(opusTone) ?? []
+expect(opusSound.count > 15000 && abs(peak(opusSound[4000..<12000]) - 0.5) < 0.05, "Opus voice decodes at the right level (\(opusSound.count) samples)")
+// A headset sends its voice in lumps of 160 ms.
+let lumpRing = VoiceRing(inputRate: 16000, outputRate: 48000, waitSeconds: AssistantMic.waitSeconds, slackSeconds: AssistantMic.slackSeconds)
+var lumpOut: [Float] = [], lumpChunk = [Float](repeating: 0, count: 480)
+for tick in 0..<500 {
+    if tick % 16 == [0, 3, 1][tick / 16 % 3] { lumpRing.write([Float](repeating: 1, count: 2560), count: 2560) }
+    lumpRing.read(into: &lumpChunk, count: 480); lumpOut += lumpChunk
+}
+expect(lumpOut[48000...].allSatisfy { $0 > 0 }, "voice that arrives in uneven lumps plays without gaps")
 var broken = AccessoryLink.Reader()
 expect(broken.add(hex("10 00 03 08 0b 5a")).isEmpty && broken.add(hex("10 00 05 08 37 ba 03 00")).count == 1, "a broken message is skipped")
 let coded = try Data(contentsOf: URL(fileURLWithPath: "Tests/voice.msbc")), known = try Data(contentsOf: URL(fileURLWithPath: "Tests/voice.f32"))
