@@ -149,6 +149,15 @@ enum MicLimits {
     /// While one is open, macOS tells every headset that a call is active, and headsets then refuse
     /// to open their assistant mic (error 7, busy).
     static func canOpenAll(phoneLink: Int, assistant: Int) -> Bool { phoneLink == 0 || (phoneLink == 1 && assistant == 0) }
+
+    enum Start: Equatable { case all, assistant, mac }
+
+    /// What "both headphone mics" opens. Until someone picks a mic, it must neither lower the movie's quality
+    /// nor open an assistant mic, because that can change the voice assistant set on the headphones for good.
+    static func start(canOpenAll: Bool, isChosen: Bool, keepsQuality: Bool, assistant: Int) -> Start {
+        if canOpenAll, isChosen || (keepsQuality && assistant == 0) { return .all }
+        return isChosen && assistant > 0 ? .assistant : .mac
+    }
 }
 
 /// Battery levels from macOS's Bluetooth report, by lowercase address ("00-11-22-33-44-55").

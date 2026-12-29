@@ -121,13 +121,18 @@ final class DuoModel {
         !headset.isBluetooth || highStereoHeadsets.contains(headset.address) || assistantHeadsets.contains(headset.address)
     }
 
-    /// Until someone picks it, "both" never costs any movie quality.
     private var hasChosenMic: Bool { Saved.store.string(forKey: "mic") != nil }
 
     /// The saved choice. When two headsets can't both use their mics, one read over its assistant channel
     /// is paired with the MacBook mic, which keeps the movie's quality on every headset.
     var activeMic: String {
-        if micChoice == Self.bothMics { return canUseBothMics && (hasChosenMic || headsets.allSatisfy(keepsQuality)) ? micChoice : headsets.first { assistantHeadsets.contains($0.address) }?.address ?? Self.macMic }
+        if micChoice == Self.bothMics {
+            switch MicLimits.start(canOpenAll: canUseBothMics, isChosen: hasChosenMic, keepsQuality: headsets.allSatisfy(keepsQuality), assistant: assistantHeadsets.count) {
+            case .all: return Self.bothMics
+            case .assistant: return headsets.first { assistantHeadsets.contains($0.address) }?.address ?? Self.macMic
+            case .mac: return Self.macMic
+            }
+        }
         return headsetsWithMic.contains(micChoice) ? micChoice : Self.macMic
     }
     private let keys = VolumeKeys()

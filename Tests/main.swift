@@ -151,6 +151,10 @@ expect(AccessoryLink.speechState(.speaking) == hex("10 00 06 08 0e 72 02 08 03")
        "speech state and setup are encoded right")
 expect(!MicLimits.canOpenAll(phoneLink: 2, assistant: 0) && MicLimits.canOpenAll(phoneLink: 1, assistant: 0), "the Mac opens one ordinary Bluetooth mic")
 expect(!MicLimits.canOpenAll(phoneLink: 1, assistant: 1) && MicLimits.canOpenAll(phoneLink: 0, assistant: 2), "an open phone-link mic blocks assistant mics")
+expect(MicLimits.start(canOpenAll: true, isChosen: false, keepsQuality: true, assistant: 0) == .all, "both mics are the default when nothing is lost")
+expect(MicLimits.start(canOpenAll: true, isChosen: false, keepsQuality: false, assistant: 0) == .mac, "the default never lowers the movie's quality")
+expect(MicLimits.start(canOpenAll: true, isChosen: false, keepsQuality: true, assistant: 1) == .mac && MicLimits.start(canOpenAll: false, isChosen: false, keepsQuality: true, assistant: 1) == .mac, "an assistant mic opens only after someone picks it")
+expect(MicLimits.start(canOpenAll: false, isChosen: true, keepsQuality: true, assistant: 1) == .assistant, "a chosen pair that can't open both uses the assistant mic")
 func gated(_ onlyWearer: Bool) -> (wearer: Float, nearby: Float, whisper: Float) {
     var gate = SpeechGate(sampleRate: 48000), sound = tone(0.1) + tone(0, seconds: 1.5) + tone(0.006) + tone(0, seconds: 8) + tone(0.02)
     sound.withUnsafeMutableBufferPointer { b in for i in stride(from: 0, to: b.count - 480, by: 480) { gate.process(b.baseAddress! + i, count: 480, thresholdDB: -52, onlyWearer: onlyWearer) } }

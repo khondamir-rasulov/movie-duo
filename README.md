@@ -49,12 +49,12 @@ Pick one in the panel under Whisper Mode, or in Settings › Voice.
 |---|---|---|
 | **MacBook only** | Full | You hear your own voice slightly late |
 | **AirPods + MacBook** (AirPods Pro 2 or later, AirPods 4, AirPods Max 2) | Stays in 48 kHz stereo | The AirPods hear their wearer, the MacBook hears the other person, and the AirPods wearer's own voice is removed. Doesn't work while a Bluetooth mouse or keyboard is connected |
-| **Headphones with Alexa built in + MacBook** (tested with the Sony WH-1000XM5) | Stays the same | Works the same way. Movie Duo sets the headphones' voice assistant to Alexa to reach the mic. Voices arrive about a third of a second late |
+| **Headphones with Alexa built in + MacBook** (tested with the Sony WH-1000XM5) | Stays the same | Works the same way. Once you pick it, Movie Duo sets the headphones' voice assistant to Alexa to reach the mic, and it stays that way until you change it in the headphones' own app. Voices arrive about a third of a second late |
 | **Another headset + MacBook** | Drops on that headset if it is Bluetooth | Works the same way, but some Bluetooth headsets go silent |
-| **Both headphone mics** (default when it keeps the movie's quality) | Depends on each headset, as above | Not possible for AirPods together with an Alexa headset: macOS reports the AirPods' mic as a phone call, and the other headset then keeps its mic closed. Movie Duo uses the Alexa headset's mic and the MacBook mic instead |
+| **Both headphone mics** (default when nothing is lost, otherwise MacBook only) | Depends on each headset, as above | Not possible for AirPods together with an Alexa headset: macOS reports the AirPods' mic as a phone call, and the other headset then keeps its mic closed. Movie Duo uses the Alexa headset's mic and the MacBook mic instead |
 
 <details>
-<summary><b>How can two Bluetooth headsets both use their own mics?</b></summary>
+<summary><b>How can a Bluetooth headset use its own mic without losing movie quality?</b></summary>
 <br>
 
 In our tests, macOS delivered sound from only one Bluetooth microphone at a time, and opening it dropped the movie to phone-call quality.
